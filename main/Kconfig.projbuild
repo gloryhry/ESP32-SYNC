@@ -1,0 +1,26 @@
+menu "ESP32 SYNC Wi-Fi"
+
+config SYNC_WIFI_TX_POWER_QDBM
+    int "Maximum AP TX power (0.25 dBm units)"
+    range 8 80
+    default 34
+    help
+        Applied after every Wi-Fi start, including configuration updates and
+        rollback. 34 requests 8.5 dBm; 80 requests 20 dBm. The driver can round
+        down or further limit the value according to PHY and country settings.
+        Compare with a known-good board before diagnosing an RF hardware fault.
+
+endmenu
+
+menu "ESP32 SYNC outputs"
+
+config SYNC_SEEKER_TIME_PACKET
+    bool "Send Seeker timestamp packets on GPIO5"
+    default y
+    help
+        By default the Seeker lane outputs PPS on GPIO4 and sends a 24-byte
+        timestamp packet on GPIO5 at 115200 8N1 after each PPS falling edge.
+        Disable this option for PPS-only output with GPIO5 at UART idle level.
+        MID360 PPS/GPRMC output is independent of this option.
+
+endmenu

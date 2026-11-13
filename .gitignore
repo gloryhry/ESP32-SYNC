@@ -1,0 +1,30 @@
+# ESP-IDF 构建目录与固件发布目录
+build*/
+dist/
+
+# 自动生成的配置与构建缓存；保留 sdkconfig.defaults
+sdkconfig
+sdkconfig.old
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+build.ninja
+.ninja_deps
+.ninja_log
+
+# 编译中间文件与固件产物
+*.o
+*.obj
+*.a
+*.so
+*.elf
+*.map
+*.bin
+*.hex
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 下载的 ESP-AT 预编译固件包
+/ESP32-C3/ESP32-C3-MINI-1-V2.4.2.0/
