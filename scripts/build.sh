@@ -3,6 +3,7 @@ set -euo pipefail
 source "$(dirname "$0")/board.sh"
 [[ $# == 0 ]] || exit 2
 exec docker run --rm --user "$(id -u):$(id -g)" \
+  -e CCACHE_DIR=/tmp/esp32-sync-ccache \
   -e IDF_TARGET=esp32c3 -e board="$board" -e profile="$profile" \
   -v "$project_dir:/project" -w /project "$idf_image" bash -ec '
   build="/project/build-$board/$profile"
