@@ -14,6 +14,10 @@
 
 实现依据：[Espressif v5.5.5 Wi-Fi API](https://docs.espressif.com/projects/esp-idf/en/v5.5.5/esp32c3/api-reference/network/esp_wifi.html#_CPPv425esp_wifi_set_max_tx_power6int8_t) 要求在 Wi-Fi 启动后设置最大功率，单位为 0.25 dBm。默认改为 `34`（请求 8.5 dBm）；驱动、PHY 与地区限制可能影响实际值，启动日志会回读。该设置每次初始启动、修改 Wi-Fi 和失败回退均执行。
 
+## CORE 1.3.0 补充
+
+先查看[当前实机结果](verification/2026-12-28-core.md)。以下操作使用 CORE，SuperMini 需将命令与路径中的 `core` 换为 `supermini`。原有 2026-10 的故障记录只作历史对照。CORE 的原生 USB 控制台与板载 Type-C 接线不同，使用 `./scripts/flash.sh core /dev/ttyACM0 monitor` 查看应用日志。发生异常时先核对 uptime、复位原因和 AP_START，再看同一 BSSID 是否可见、DHCP 是否成功以及网页能否连接。扫描不到时隔几秒重复扫描。打开第三方串口工具若使 uptime 归零，检查 DTR/RTS。
+
 ## 1 构建并核对生产固件
 
 在能访问 Docker 和开发板的宿主机执行。先退出占用串口的监视器，工作目录为项目根目录：
@@ -22,7 +26,7 @@
 cd /home/glory/ESP32SYNC
 ./scripts/test.sh
 ./scripts/test-http.sh
-./scripts/build.sh
+./scripts/build.sh core
 ```
 
 若测试提示 LeakSanitizer 不能在 ptrace 下运行，可在相同受限环境用 `ASAN_OPTIONS=detect_leaks=0 ./scripts/test.sh` 验证 ASan/UBSan；这不包含内存泄漏检查。构建必须正常结束；不能将上次的 bin 当作新结果。
@@ -32,7 +36,7 @@ cd /home/glory/ESP32SYNC
 ```bash
 python3 - <<'PY'
 import hashlib, json, pathlib
-d = pathlib.Path('dist')
+d = pathlib.Path('dist/core/production')
 m = json.loads((d / 'manifest.json').read_text())
 c = json.loads((d / 'sdkconfig.json').read_text())
 assert m['project'] == 'esp32_sync' and m['target'] == 'esp32c3'
@@ -44,7 +48,7 @@ print('Production package verified: 34 qdBm; hardware acceptance still pending')
 PY
 ```
 
-打包器读取 `build/config/sdkconfig.json`。旧构建缺少功率字段时会拒绝打包，且不改动原发布文件。生产构建仍必须通过 PPS/IRAM 检查。生产固件与诊断固件的项目名、输出目录和合并镜像名称均不同。
+打包器读取 `build-core/production/config/sdkconfig.json`。旧构建缺少功率字段时会拒绝打包，且不改动原发布文件。生产构建仍必须通过 PPS/IRAM 检查。生产固件与诊断固件的项目名、输出目录和合并镜像名称均不同。
 
 修改 `sdkconfig.defaults` 不会覆盖已生成的 `sdkconfig`。本次两者均已设置 34；若需 A/B 功率测试，使用下面的固定镜像打开 `menuconfig`，在 `ESP32 SYNC Wi-Fi → Maximum AP TX power` 中修改，然后重建、重新烧录并核对回读值：
 
@@ -52,7 +56,7 @@ PY
 esp_idf_image='espressif/idf:v5.5.5@sha256:a9231d0697ab8f7517cc072e93b7c83e04907bfbfba80b6440d7dbbf90665cf2'
 docker run --rm -it --user "$(id -u):$(id -g)" \
   -e IDF_TARGET=esp32c3 -v "$PWD:/project" -w /project "$esp_idf_image" \
-  idf.py menuconfig
+  idf.py -B build-core/production -D SYNC_BOARD=core -D SDKCONFIG=/project/build-core/production/sdkconfig menuconfig
 ```
 
 可以比较 34 与 60（请求 15 dBm）；必要时再试 8（请求 2 dBm）。每次只改功率，保持板卡、电源、终端、距离和信道一致，记录实际回读值，测试后恢复 34。单次恢复可见只能支持兼容性假设，不能单独区分供电、板上天线或驱动因素。
@@ -60,8 +64,8 @@ docker run --rm -it --user "$(id -u):$(id -g)" \
 ## 2 分段烧录与运行检查
 
 ```bash
-./scripts/flash.sh /dev/ttyACM0 flash
-./scripts/flash.sh /dev/ttyACM0 monitor
+./scripts/flash.sh core /dev/ttyACM0 flash
+./scripts/flash.sh core /dev/ttyACM0 monitor
 ```
 
 松开 BOOT 后按一次 RESET，观察至少 30 秒。预期包含（事件与参数日志的先后可能不同）：
@@ -108,15 +112,15 @@ curl --noproxy '*' --max-time 5 http://192.168.0.1/api/config
 默认参数为：开放 SSID **ESP32_SYNC_DIAG**、2.4 GHz 信道 1、功率请求 34、默认 DHCP 网段 **192.168.4.0/24**、网关 **192.168.4.1**。它不提供 HTTP 服务，浏览器打不开网页不能作为失败标准。
 
 ```bash
-./scripts/build-ap-probe.sh
+./scripts/build-ap-probe.sh core
 ```
 
-成功后生成 `build-ap-probe/esp32_sync_ap_probe.elf` 和 `dist/ap-probe/`，不会覆盖生产 bin。核对诊断包：
+成功后生成 `build-core/ap-probe/esp32_sync_ap_probe.elf` 和 `dist/core/ap-probe/`，不会覆盖生产 bin。核对诊断包：
 
 ```bash
 python3 - <<'PY'
 import hashlib, json, pathlib
-d = pathlib.Path('dist/ap-probe')
+d = pathlib.Path('dist/core/ap-probe')
 m = json.loads((d / 'manifest.json').read_text())
 assert m['project'] == 'esp32_sync_ap_probe' and m['profile'] == 'ap-probe'
 assert m['wifi_tx_power_requested_qdbm'] == 34
@@ -124,8 +128,8 @@ for f in m['files']:
     assert hashlib.sha256((d / f['file']).read_bytes()).hexdigest() == f['sha256'], f['file']
 print('Probe package verified')
 PY
-./scripts/flash-ap-probe.sh /dev/ttyACM0 flash
-./scripts/flash-ap-probe.sh /dev/ttyACM0 monitor
+./scripts/flash-ap-probe.sh core /dev/ttyACM0 flash
+./scripts/flash-ap-probe.sh core /dev/ttyACM0 monitor
 ```
 
 观察 `probe_start: ESP_OK`、`requested=34 actual=...`、`AP ready: SSID=ESP32_SYNC_DIAG`，以及每 5 秒递增的 uptime。在相同位置和终端上重新扫描，连接并确认获得 `192.168.4.x` 地址、串口有 DHCP 分配事件。
@@ -137,8 +141,8 @@ PY
 ```bash
 docker run --rm -it --user "$(id -u):$(id -g)" \
   -e IDF_TARGET=esp32c3 -v "$PWD:/project" -w /project "$esp_idf_image" \
-  idf.py -C diagnostics/softap -B /project/build-ap-probe menuconfig
-./scripts/build-ap-probe.sh
+  idf.py -C diagnostics/softap -B /project/build-core/ap-probe -D SYNC_BOARD=core -D SDKCONFIG=/project/build-core/ap-probe/sdkconfig menuconfig
+./scripts/build-ap-probe.sh core
 ```
 
 ## 4 判定和下一步
@@ -159,9 +163,9 @@ docker run --rm -it --user "$(id -u):$(id -g)" \
 结束诊断后退出监视器（`Ctrl+]`），恢复生产应用：
 
 ```bash
-./scripts/build.sh
-./scripts/flash.sh /dev/ttyACM0 flash
-./scripts/flash.sh /dev/ttyACM0 monitor
+./scripts/build.sh core
+./scripts/flash.sh core /dev/ttyACM0 flash
+./scripts/flash.sh core /dev/ttyACM0 monitor
 ```
 
 核对项目名 `esp32_sync`、生产 SSID 和功率日志、PPS/TX 增长及已保存蓝灯设置，然后重新校时。

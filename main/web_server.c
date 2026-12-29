@@ -1,3 +1,6 @@
+#ifdef ESP_PLATFORM
+#include "esp_app_desc.h"
+#endif
 #include "web_server.h"
 #include <math.h>
 #include <stdlib.h>
@@ -112,6 +115,10 @@ static esp_err_t get_status(httpd_req_t *req)
     cJSON *j = cJSON_CreateObject();
     cJSON_AddNumberToObject(j, "utc_ms", s.utc_ms);
     cJSON_AddNumberToObject(j, "uptime_ms", s.uptime_us / 1000);
+    cJSON_AddStringToObject(j, "board", SYNC_BOARD_NAME);
+#ifdef ESP_PLATFORM
+    cJSON_AddStringToObject(j, "version", esp_app_get_description()->version);
+#endif
     cJSON_AddBoolToObject(j, "running", s.running);
     cJSON_AddBoolToObject(j, "time_pending", s.time_pending);
     cJSON_AddStringToObject(j, "wait_reason", s.wait_reason == SYNC_WAIT_BOOT ? "boot" :
@@ -130,7 +137,17 @@ static esp_err_t get_status(httpd_req_t *req)
     cJSON_AddNumberToObject(pps, "utc_ms", s.pps_utc_sec * 1000);
     cJSON_AddBoolToObject(pps, "high", s.pps_high);
     cJSON_AddNumberToObject(pps, "period_us", SYNC_PERIOD_US);
-    cJSON_AddNumberToObject(pps, "high_us", SYNC_HIGH_US);
+    cJSON_AddNumberToObject(pps, "high_us", SYNC_MID360_HIGH_US);
+    cJSON *gemini = cJSON_AddObjectToObject(j, "gemini_trigger");
+    cJSON_AddBoolToObject(gemini, "enabled", true);
+    cJSON_AddNumberToObject(gemini, "pin", SYNC_GEMINI_GPIO);
+    cJSON_AddNumberToObject(gemini, "period_us", SYNC_GEMINI_PERIOD_US);
+    cJSON_AddNumberToObject(gemini, "high_us", SYNC_GEMINI_HIGH_US);
+    cJSON_AddBoolToObject(gemini, "high", s.gemini_trigger.high);
+    cJSON_AddNumberToObject(gemini, "count", s.gemini_trigger.count);
+    cJSON_AddNumberToObject(gemini, "pps_sequence", s.gemini_trigger.pps_sequence);
+    cJSON_AddNumberToObject(gemini, "pulse_index", s.gemini_trigger.pulse_index);
+    cJSON_AddNumberToObject(gemini, "generation", s.gemini_trigger.generation);
     const int pps_pins[] = {4, 6}, mid360_pins[] = {7}, seeker_pins[] = {5};
     cJSON_AddItemToObject(pps, "pins", cJSON_CreateIntArray(pps_pins, 2));
     /* Keep the historical uart object for MID360 clients. */
@@ -143,6 +160,8 @@ static esp_err_t get_status(httpd_req_t *req)
     cJSON_AddNumberToObject(uart, "tx_delay_us", s.mid360.tx_delay_us);
     cJSON_AddNumberToObject(uart, "baud", 9600);
     cJSON_AddNumberToObject(uart, "pps_pin", 6);
+    cJSON_AddBoolToObject(uart, "pps_high", s.pps_high);
+    cJSON_AddNumberToObject(uart, "pps_high_us", SYNC_MID360_HIGH_US);
     cJSON_AddNumberToObject(uart, "target_delay_us", SYNC_SEND_US);
     cJSON_AddNumberToObject(uart, "generation", s.mid360.generation);
     cJSON_AddNumberToObject(uart, "dropped", s.mid360.dropped);
@@ -151,16 +170,19 @@ static esp_err_t get_status(httpd_req_t *req)
     cJSON_AddItemToObject(uart, "pins", cJSON_CreateIntArray(mid360_pins, 1));
     cJSON *seeker = cJSON_AddObjectToObject(j, "seeker_uart");
     cJSON_AddBoolToObject(seeker, "enabled", s.seeker_tx_enabled);
-    cJSON_AddStringToObject(seeker, "protocol", "seeker_pps_le24_crc32");
-    cJSON_AddStringToObject(seeker, "last_packet_hex", s.last_seeker_hex);
-    cJSON_AddNumberToObject(seeker, "packet_size", SYNC_SEEKER_PACKET_SIZE);
+    cJSON_AddStringToObject(seeker, "protocol", "GPZDA");
+    cJSON_AddStringToObject(seeker, "last_sentence", s.last_zda);
+    cJSON_AddNumberToObject(seeker, "packet_size", SYNC_ZDA_SIZE);
     cJSON_AddNumberToObject(seeker, "sequence", s.seeker.sequence);
     cJSON_AddNumberToObject(seeker, "sec", s.seeker.utc_sec);
-    cJSON_AddNumberToObject(seeker, "nsec", s.seeker.utc_nsec);
+    cJSON_AddNumberToObject(seeker, "nsec", 0);
     cJSON_AddNumberToObject(seeker, "count", s.seeker.count);
     cJSON_AddNumberToObject(seeker, "tx_delay_us", s.seeker.tx_delay_us);
-    cJSON_AddNumberToObject(seeker, "baud", 115200);
+    cJSON_AddNumberToObject(seeker, "baud", 9600);
     cJSON_AddNumberToObject(seeker, "pps_pin", 4);
+    cJSON_AddBoolToObject(seeker, "pps_high", s.seeker_pps_high);
+    cJSON_AddNumberToObject(seeker, "pps_high_us", SYNC_SEEKER_HIGH_US);
+    cJSON_AddNumberToObject(seeker, "target_delay_us", SYNC_SEEKER_HIGH_US);
     cJSON_AddNumberToObject(seeker, "generation", s.seeker.generation);
     cJSON_AddNumberToObject(seeker, "dropped", s.seeker.dropped);
     cJSON_AddNumberToObject(seeker, "queue_drops", s.seeker.queue_drops);
@@ -269,7 +291,7 @@ static esp_err_t post_config(httpd_req_t *req)
     esp_err_t err = network_save(&next);
     if (err == ESP_ERR_INVALID_STATE) return message(req, "409 Conflict", "Wi-Fi 配置正在应用，请稍后重试");
     if (err != ESP_OK) return message(req, "500 Internal Server Error", "保存失败，仍使用旧配置");
-    esp_err_t sent = message(req, "202 Accepted", "已保存，约 1 秒后重启 AP；请使用新配置重新连接，两路输出持续运行");
+    esp_err_t sent = message(req, "202 Accepted", "已保存，约 1 秒后重启 AP；请使用新配置重新连接，三路输出持续运行");
     network_apply_saved();
     return sent;
 }

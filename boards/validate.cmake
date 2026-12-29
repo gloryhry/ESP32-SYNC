@@ -1,0 +1,7 @@
+if(NOT "${SYNC_BOARD}" MATCHES "^(core|supermini)$")
+    message(FATAL_ERROR "Specify -DSYNC_BOARD=core or -DSYNC_BOARD=supermini and the matching board defaults")
+endif()
+string(TOUPPER "${SYNC_BOARD}" board_key)
+if(NOT CONFIG_SYNC_BOARD_${board_key})
+    message(FATAL_ERROR "Selected board differs from sdkconfig. Check the build directory and board defaults.")
+endif()

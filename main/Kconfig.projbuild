@@ -15,12 +15,20 @@ endmenu
 menu "ESP32 SYNC outputs"
 
 config SYNC_SEEKER_TIME_PACKET
-    bool "Send Seeker timestamp packets on GPIO5"
+    bool "Send Seeker GPZDA sentences on GPIO5"
     default y
     help
-        By default the Seeker lane outputs PPS on GPIO4 and sends a 24-byte
-        timestamp packet on GPIO5 at 115200 8N1 after each PPS falling edge.
+        By default the Seeker lane outputs PPS on GPIO4 and sends a UTC GPZDA
+        sentence on GPIO5 at 9600 8N1 after the 5 ms pulse falls.
         Disable this option for PPS-only output with GPIO5 at UART idle level.
         MID360 PPS/GPRMC output is independent of this option.
 
 endmenu
+
+choice SYNC_BOARD
+    prompt "ESP32 SYNC board"
+    config SYNC_BOARD_SUPERMINI
+        bool "ESP32-C3 SuperMini"
+    config SYNC_BOARD_CORE
+        bool "LuatOS CORE ESP32-C3 classic, external flash"
+endchoice

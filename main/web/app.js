@@ -57,7 +57,7 @@ async function loadConfig() {
     $('password-state').textContent = c.password_set ? '当前已设置密码，密码不会从设备回传。' : '当前为开放网络，无密码。';
     configLoaded = true;
     if (!Number.isInteger(c.led_duration_ms) || c.led_duration_ms < 0 || c.led_duration_ms > 999)
-      throw new Error('设备返回的蓝灯时长无效');
+      throw new Error('设备返回的指示灯时长无效');
     // An earlier read must not overwrite an edit or a completed save.
     if (revision === ledRevision && !ledBusy) {
       ledLoaded = true;
@@ -181,7 +181,7 @@ function render(s) {
   if (s.time_error && s.time_error !== 'ESP_OK')
     message('time-message', '校时未生效：时间越界或输出已停止（' + s.time_error + '）', true);
   else if (lastCalibrationCount !== null && s.calibration_count > lastCalibrationCount)
-    message('time-message', '两路校时已统一生效，同步输出已恢复。');
+    message('time-message', '三路校时已统一生效，同步输出已恢复。');
   else if (s.time_pending)
     message('time-message', s.wait_reason === 'time' ?
       '已停发，等待至少 10 秒后于新 UTC 整秒恢复；时间继续推进。' : '正在完整结束当前脉冲和已启用的报文输出，随后停发至少 10 秒。');
@@ -196,20 +196,30 @@ function render(s) {
   $('tx-detail').textContent = `报文 #${s.uart.sequence} · 目标沿后 20 ms · GPIO7`;
   const seeker = s.seeker_uart;
   const seekerEnabled = seeker.enabled !== false;
-  $('seeker-mode').textContent = seekerEnabled ? '115200 · 二进制' : '仅 PPS';
-  $('seeker-format').textContent = seekerEnabled ? '115200 · 8N1 · 24 bytes' : '时间包已关闭';
-  $('seeker-packet').textContent = seekerEnabled ? (seeker.last_packet_hex || '等待时间包…') : '仅发送 PPS，不发送时间数据包';
+  $('seeker-mode').textContent = seekerEnabled ? '9600 · GPZDA' : '仅 PPS';
+  $('seeker-format').textContent = seekerEnabled ? '9600 · 8N1 · 38 字节' : '时间包已关闭';
+  $('seeker-packet').textContent = seekerEnabled ? (seeker.last_sentence || '等待时间包…') : '仅发送 PPS，不发送时间数据包';
   $('seeker-detail').textContent = !seekerEnabled ? 'PPS GPIO4 · GPIO5 无时间数据输出' : seeker.sequence ?
-    `报文 #${seeker.sequence} · Unix ${seeker.sec}.${String(seeker.nsec).padStart(9, '0')} UTC` : '等待首次 Seeker 时间包';
+    `报文 #${seeker.sequence} · ${SyncTime.format(seeker.sec * 1000)} UTC` : '等待首次 Seeker 时间包';
   $('seeker-delay').textContent = !seekerEnabled ? '时间包已关闭' : seeker.sequence ? `提交延迟 ${(seeker.tx_delay_us / 1000).toFixed(2)} ms · GPIO5` : '提交延迟 —';
   $('seeker-state').textContent = seekerEnabled ? `第一路：完整发送 ${seeker.count} · 丢弃 ${seeker.dropped} · 队列丢弃 ${seeker.queue_drops} · 发送异常 ${seeker.tx_errors}` : '第一路：仅 PPS，时间包发送已关闭';
   $('mid360-state').textContent = `第二路：完整发送 ${s.uart.count} · 丢弃 ${s.uart.dropped} · 队列丢弃 ${s.uart.queue_drops} · 发送异常 ${s.uart.tx_errors}`;
+  const gemini = s.gemini_trigger;
+  $('gemini-mode').textContent = !gemini ? '等待读取' : !s.running ? '故障停发' :
+    s.time_pending ? (s.wait_reason === 'time' ? '校时停发' : '等待当前输出结束') : '10 Hz · 上升沿';
+  $('gemini-count').textContent = gemini ? gemini.count : '—';
+  $('gemini-detail').textContent = gemini?.count ?
+    `PPS #${gemini.pps_sequence} · 本秒第 ${gemini.pulse_index + 1}/10 次 · 时间版本 ${gemini.generation}` : '等待首次触发';
+  $('gemini-state').textContent = gemini ?
+    `GPIO${gemini.pin} · 周期 ${gemini.period_us / 1000} ms · 目标高电平 ${gemini.high_us / 1000} ms · 快照电平${gemini.high ? '高' : '低'}` : '等待第三路状态…';
   $('sent-count').textContent = s.uart.count + seeker.count;
   $('drop-count').textContent = s.counters.dropped;
   $('timer-errors').textContent = s.counters.timer_faults;
   $('tx-errors').textContent = s.counters.tx_errors;
   $('diagnostics').textContent = `最长定时器响应延迟 ${s.counters.max_alarm_late_us} µs · 队列丢弃 ${s.counters.queue_drops} · 运行 ${Math.floor(s.uptime_ms / 1000)} 秒。状态来自发送端软件，不代表接收设备已锁定。`;
-  $('led-state').textContent = `设备快照：蓝灯${s.led.on ? '亮' : '灭'} · 已设置 ${s.led.duration_ms} 毫秒${s.running ? '' : ' · 同步输出已停止，保存的设置将在重启后使用'}。`;
+  $("board-name").textContent = s.board || "—";
+  $("firmware-version").textContent = s.version ? "v" + s.version : "—";
+  $('led-state').textContent = `设备快照：GPIO${s.led.pin} 指示灯${s.led.on ? '亮' : '灭'} · 已设置 ${s.led.duration_ms} 毫秒${s.running ? '' : ' · 同步输出已停止，保存的设置将在重启后使用'}。`;
   if (wifiApplying && !s.ap_applying && performance.now() - wifiApplyStarted > 1800) {
     wifiApplying = false; $('save-wifi').disabled = false;
     message('wifi-message', s.ap_error === 'ESP_OK' ? 'Wi-Fi 配置已应用，连接已恢复。' : 'AP 更新失败，已尝试恢复旧配置：' + s.ap_error, s.ap_error !== 'ESP_OK');
@@ -222,7 +232,7 @@ function renderEngine(s, elapsed = 0) {
   $('engine').textContent = !s.running ? '输出已停止 · 请检查异常计数并重启' :
     s.wait_reason === 'boot' ? '输出初始化中' :
     s.wait_reason === 'time' ? `校时停发 · ${countdown}` :
-    s.time_pending ? '正在完整结束当前脉冲和已启用的报文输出' : '双路同步引擎运行中';
+    s.time_pending ? '正在完整结束当前脉冲和已启用的报文输出' : '三路同步引擎运行中';
 }
 async function poll() {
   try {

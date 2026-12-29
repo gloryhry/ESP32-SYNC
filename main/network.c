@@ -45,10 +45,18 @@ static esp_err_t configure_ap(const sync_wifi_config_t *cfg)
 }
 
 /* Enforce the policy at the common start point for boot, updates and rollback. */
-static esp_err_t start_ap(void)
+static esp_err_t start_ap(unsigned attempts)
 {
-    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "AP start");
-    esp_err_t err = esp_wifi_set_max_tx_power(CONFIG_SYNC_WIFI_TX_POWER_QDBM);
+    esp_err_t err;
+    while ((err = esp_wifi_start()) != ESP_OK) {
+        if (--attempts == 0) {
+            ESP_LOGE(TAG, "AP start failed: %s", esp_err_to_name(err));
+            return err;
+        }
+        ESP_LOGW(TAG, "AP start failed: %s; retry in 500 ms", esp_err_to_name(err));
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+    err = esp_wifi_set_max_tx_power(CONFIG_SYNC_WIFI_TX_POWER_QDBM);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "TX power request=%d qdBm failed: %s; stopping AP",
                  CONFIG_SYNC_WIFI_TX_POWER_QDBM, esp_err_to_name(err));
@@ -124,12 +132,12 @@ static void apply_worker(void *arg)
         xSemaphoreGive(mutex);
         esp_err_t err = esp_wifi_stop();
         if (err == ESP_OK) err = configure_ap(&next);
-        if (err == ESP_OK) err = start_ap();
+        if (err == ESP_OK) err = start_ap(1);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "AP update failed: %s; restoring previous configuration", esp_err_to_name(err));
             esp_wifi_stop();
             esp_err_t rollback = configure_ap(&previous);
-            if (rollback == ESP_OK) rollback = start_ap();
+            if (rollback == ESP_OK) rollback = start_ap(1);
             esp_err_t saved = persist(&previous);
             if (rollback != ESP_OK || saved != ESP_OK)
                 ESP_LOGE(TAG, "Rollback: radio=%s, storage=%s", esp_err_to_name(rollback), esp_err_to_name(saved));
@@ -184,7 +192,15 @@ esp_err_t network_start(void)
     ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "Wi-Fi storage");
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_AP), TAG, "AP mode");
     ESP_RETURN_ON_ERROR(configure_ap(&state.config), TAG, "AP config");
-    ESP_RETURN_ON_ERROR(start_ap(), TAG, "AP start/power policy");
+#if CONFIG_SYNC_BOARD_CORE
+    /* This control page needs no secondary channel. Keep the AP usable even
+     * if a future radio driver rejects the optional bandwidth preference. */
+    err = esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+    if (err != ESP_OK) ESP_LOGW(TAG, "HT20 unavailable: %s", esp_err_to_name(err));
+    ESP_RETURN_ON_ERROR(start_ap(3), TAG, "AP start/power policy");
+#else
+    ESP_RETURN_ON_ERROR(start_ap(1), TAG, "AP start/power policy");
+#endif
     if (xTaskCreate(apply_worker, "ap_apply", 4096, NULL, 4, &apply_task) != pdPASS)
         return ESP_ERR_NO_MEM;
     ESP_LOGI(TAG, "AP ready at http://192.168.0.1/ (DHCP .100-.150)");

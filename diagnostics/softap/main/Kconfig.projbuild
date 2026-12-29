@@ -1,0 +1,2 @@
+# Use exactly the same power option as the production application.
+rsource "../../../main/Kconfig.projbuild"

@@ -24,7 +24,7 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def package(build, dest, diagnostic):
+def package(build, dest, diagnostic, board):
     args = read_json(build / 'flasher_args.json')
     project = read_json(build / 'project_description.json')
     config = read_json(build / 'config/sdkconfig.json')
@@ -33,6 +33,9 @@ def package(build, dest, diagnostic):
     # Validate everything before creating or changing any distribution files.
     if type(power) is not int or not 8 <= power <= 80:
         raise ValueError('Compiled SYNC_WIFI_TX_POWER_QDBM missing/invalid; rebuild firmware first')
+    compiled = [name for name in ('core', 'supermini') if config.get('SYNC_BOARD_' + name.upper())]
+    if compiled != [board]:
+        raise ValueError('Compiled board does not match selected board')
     expected = 'esp32_sync_ap_probe' if diagnostic else 'esp32_sync'
     if project['project_name'] != expected or project['target'] != 'esp32c3':
         raise ValueError(f'Expected {expected} for esp32c3; check build directory and --diagnostic')
@@ -41,7 +44,10 @@ def package(build, dest, diagnostic):
     if diagnostic and dest.resolve() == pathlib.Path('dist').resolve():
         raise ValueError('Diagnostic output must not overwrite production dist')
     if (dest / 'manifest.json').exists():
-        if read_json(dest / 'manifest.json')['project'] != expected:
+        existing = read_json(dest / 'manifest.json')
+        if existing.get('board') != board:
+            raise ValueError('Output directory contains a different board or legacy package')
+        if existing['project'] != expected:
             raise ValueError('Output directory contains a different firmware project')
 
     flash_settings = args['flash_settings']
@@ -59,7 +65,7 @@ def package(build, dest, diagnostic):
 
     merged_name = 'esp32-sync-ap-probe-merged.bin' if diagnostic else 'esp32-sync-merged.bin'
     manifest = {
-        'project': project['project_name'], 'version': project['project_version'],
+        'board': board, 'project': project['project_name'], 'version': project['project_version'],
         'target': project['target'], 'idf': 'v5.5.5', 'idf_image_digest': IDF_IMAGE_DIGEST,
         'profile': 'ap-probe' if diagnostic else 'production',
         'wifi_tx_power_requested_qdbm': power,
@@ -101,14 +107,16 @@ def package(build, dest, diagnostic):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--board', choices=['core', 'supermini'], required=True)
     parser.add_argument('--diagnostic', action='store_true', help='Package the independent SoftAP probe')
     parser.add_argument('--build-dir', type=pathlib.Path)
     parser.add_argument('--output-dir', type=pathlib.Path)
     options = parser.parse_args()
-    build = options.build_dir or pathlib.Path('build-ap-probe' if options.diagnostic else 'build')
-    dest = options.output_dir or pathlib.Path('dist/ap-probe' if options.diagnostic else 'dist')
+    profile = 'ap-probe' if options.diagnostic else 'production'
+    build = options.build_dir or pathlib.Path(f'build-{options.board}', profile)
+    dest = options.output_dir or pathlib.Path('dist', options.board, profile)
     try:
-        package(build, dest, options.diagnostic)
+        package(build, dest, options.diagnostic, options.board)
     except (KeyError, ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f'Packaging failed: {error}\n')
 

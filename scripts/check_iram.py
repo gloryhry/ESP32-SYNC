@@ -1,28 +1,44 @@
 """Check the linked binary, not just IRAM annotations in the C source."""
+import json
 import pathlib
 import re
 import subprocess
+import sys
 
-elf = pathlib.Path('build/esp32_sync.elf')
+build = pathlib.Path(sys.argv[1])
+elf = build / 'esp32_sync.elf'
+core = json.loads((build / 'config/sdkconfig.json').read_text()).get('SYNC_BOARD_CORE')
+led_mask = 4096 if core else 256
 symbols = subprocess.check_output(['riscv32-esp-elf-objdump', '-t', str(elf)], text=True)
-required = ['sync_pps_raise_both', 'sync_pps_lower_both', 'alarm_callback',
+required = ['sync_pps_and_gemini_raise', 'sync_pps_lower_both', 'alarm_callback',
             'sync_core_alarm', 'fail_locked', 'gptimer_get_raw_count', 'gptimer_set_alarm_action',
             'sync_led_turn_on', 'sync_led_turn_off', 'sync_led_trigger',
-            'sync_led_expire', 'sync_led_next_deadline', 'arm_next_locked']
+            'sync_led_expire', 'sync_led_next_deadline', 'arm_next_locked',
+            'sync_gemini_raise', 'sync_gemini_lower', 'sync_seeker_lower', 'sync_mid360_lower']
 for name in required:
     lines = [line for line in symbols.splitlines() if line.split()[-1:] == [name]]
     assert len(lines) == 1 and '.iram' in lines[0], f'{name} is not in IRAM: {lines}'
-for name in ['channel_status', 'settle_locked', 'drop_locked', 'enqueue_locked']:
+for name in ['channel_status', 'settle_locked', 'drop_locked', 'enqueue_locked',
+             'wake_tx_locked', 'record_gemini_rise_locked', 'deadline_ok_locked']:
     lines = [line for line in symbols.splitlines() if line.split()[-1:] == [name]]
     assert all('.iram' in line for line in lines), f'{name} escaped IRAM: {lines}'
 report = []
-for name, mask in [(name, 80) for name in required[:2]] + [
-        ('sync_led_turn_on', 256), ('sync_led_turn_off', 256)]:
+for name, mask in [('sync_pps_and_gemini_raise', 1104), ('sync_pps_lower_both', 80),
+        ('sync_seeker_lower', 16), ('sync_mid360_lower', 64),
+        ('sync_gemini_raise', 1024), ('sync_gemini_lower', 1024),
+        ('sync_led_turn_on', led_mask), ('sync_led_turn_off', led_mask)]:
     code = subprocess.check_output(['riscv32-esp-elf-objdump', '-d', f'--disassemble={name}', str(elf)], text=True)
-    # A single MMIO store is the essential two-pin atomic-update contract.
+    # One MMIO store aligns both PPS pins and Gemini slot zero atomically.
     stores = re.findall(r'\b(?:sw|sh|sb)\s', code)
     assert len(stores) == 1, f'{name}: expected exactly one store, got {len(stores)}\n{code}'
-    assert re.search(rf'\bli\s+\w+,{mask}\b', code), f'{name}: missing GPIO mask {mask:#x}\n{code}'
+    mask_seen = re.search(rf'\bli\s+\w+,{mask}\b', code)
+    if mask == 4096:
+        mask_seen = re.search(r'\blui\s+\w+,0x1\b', code)
+    assert mask_seen, f'{name}: missing GPIO mask {mask:#x}\n{code}'
+    if name in ('sync_led_turn_on', 'sync_led_turn_off'):
+        high = (name == 'sync_led_turn_on') == bool(core)
+        offset = 8 if high else 12
+        assert re.search(rf'\bsw\s+\w+,{offset}\(', code), f'{name}: wrong polarity: {code}'
     report.append(code)
 
 # Inspect linked instructions and symbol references, including compiler-generated
@@ -39,7 +55,7 @@ for line in symbols.splitlines():
         table[fields[-1]] = (int(fields[0], 16), section, 'F' in fields[1:3])
 disassembly = subprocess.check_output(['riscv32-esp-elf-objdump', '-d', str(elf)], text=True)
 project_symbols = subprocess.check_output([
-    'riscv32-esp-elf-objdump', '-t', 'build/esp-idf/main/libmain.a'], text=True)
+    'riscv32-esp-elf-objdump', '-t', str(build / 'esp-idf/main/libmain.a')], text=True)
 project_functions = set()
 for line in project_symbols.splitlines():
     fields = line.split()
@@ -106,6 +122,6 @@ report.append('IRAM/ROM SDK entrypoints (internals/indirect dispatch/assertions 
 for name in ['enqueue_locked', 'alarm_callback', 'sync_output_start']:
     if name in functions:
         report.append(f'\n{name}:\n' + '\n'.join(functions[name]))
-pathlib.Path('build/pps-disassembly.txt').write_text('\n'.join(report))
+(build / 'pps-disassembly.txt').write_text('\n'.join(report))
 print(f'IRAM placement, {len(visited)} project ISR functions, {len(sdk_entries)} SDK entrypoints '
-      'and single-store PPS/LED mask checks passed; TX idle preload before enable verified.')
+      'and single-store PPS/Gemini/LED mask checks passed; TX idle preload before enable verified.')
