@@ -1,244 +1,515 @@
-# ESP32 SYNC — ESP32-C3 CORE / SuperMini 三路同步输出
+# ESP32 SYNC
 
-原生 ESP-IDF **v5.5.5** 固件，应用版本 **1.4.0**。第一路 Seeker 输出 GPIO4 PPS 与 GPIO5 GPZDA，第二路 MID360 输出 GPIO6 PPS 与 GPIO7 GPRMC，第三路 GPIO10 为 Gemini 2L 输出 PPS 对齐的 10 Hz 上升沿触发。三路共用 GPTimer，每秒首沿用一次 GPIO 寄存器写入同时拉高 GPIO4、GPIO6、GPIO10。
+**用一块 ESP32-C3 为 Seeker、Livox MID360 和 Orbbec Gemini 2L 提供共同的整秒基准。** 固件用一个硬件定时器产生两路秒脉冲（PPS）和一路 10 Hz 相机触发，并通过两个独立串口发送 UTC 日期和时间。手机或电脑连上开发板热点，即可在离线中文网页上查看状态、校时和修改设置。
 
-**板型必选。** 合宙 CORE ESP32-C3 经典版（外置 Flash、板载 USB 转串口）使用 `core`，ESP32-C3 SuperMini 使用 `supermini`。以下以 CORE 为例。切换开发板时同时替换命令和目录中的 `core`。两块板的 GPIO 编号相同，排针位置不同，按丝印接线。不要给内置 Flash 占用 GPIO12 的板卡烧录 CORE 版。详见[双板适配与实测](docs/verification/2026-12-28-core.md)。
+[下载固件](https://github.com/gloryhry/ESP32-SYNC/releases) · [构建状态](https://github.com/gloryhry/ESP32-SYNC/actions/workflows/firmware.yml) · [完整部署教程](docs/BUILD_AND_DEPLOY.md) · [硬件验收记录](docs/ACCEPTANCE.md) · [AGPL-3.0](LICENSE)
 
-**1.4.0 授时变更（2026-12-28）**：Seeker 改为 1 Hz PPS（高电平约 5 ms）与 9600 8N1 GPZDA。已移除旧的 115200 二进制协议。MID360 保持约 100 ms 的 PPS 与沿后 20 ms 的 GPRMC，Gemini 2L 保持 10 Hz、1 ms 高脉冲。[烧录及 Seeker 联调结果](docs/verification/2026-12-28-seeker-gpzda.md)。
+| 接收设备 | 硬件信号 | 串口报文 | 接收端得到的信息 |
+|---|---|---|---|
+| Seeker | GPIO4，1 Hz，上升沿有效，高约 5 ms | GPIO5，GPZDA，默认开启 | 整秒边沿和对应的 UTC 日期、时间 |
+| Livox MID360 | GPIO6，1 Hz，上升沿有效，高约 100 ms | GPIO7，GPRMC | 整秒边沿和模拟 GPS 授时数据 |
+| Orbbec Gemini 2L | GPIO10，10 Hz，上升沿有效，高约 1 ms | 无 | 每 100 ms 一次采集触发，每秒首沿与两路 PPS 对齐 |
 
-**上电即授时。** ESP32 每次重启从 2026-01-01 00:00:00 UTC 起算。需要真实日期时，建议先给 ESP32 网页校时，确认 GPZDA 已恢复并显示正确日期，再给 Seeker 上电。若相机仍在旧日期，保持 ESP32 供电，单独断电重启 Seeker 并重新打开驱动。采集前核对图像和 IMU 时间戳。需要仅 PPS 时，在 `menuconfig` → `ESP32 SYNC outputs` 关闭 `CONFIG_SYNC_SEEKER_TIME_PACKET` 后重新编译烧录。
+> **先确定时间来源。** 每次重启后，首个 PPS 都从 `2026-01-01 00:00:00 UTC` 起算。设备无需联网即可持续输出，但不会自动获取真实日期，也不会保存上一次校时结果。需要真实 UTC 时，请先校准 ESP32，再启动接收设备。Gemini 的触发线只传递采集时刻，不传递 UTC。
 
-历史版本 **1.1.1** 已重新编译并通过 `/dev/ttyACM0` 分段烧录。启动等待 10 秒；网页校时完整结束当前输出后停发至少 10 秒，再于新 UTC 整秒恢复。真实 HTTP 已验证启动静默、两种校时来源的停发/恢复和重复请求 409，异常为 0，原蓝灯 200 ms 设置保留，见 [本次烧录与 10 秒等待验证](docs/verification/2026-10-26-wait-10s-flash.md)。历史双协议烧录见 [1.1.0 记录](docs/verification/2026-10-26-dual-protocol-flash.md)，Wi-Fi 故障背景见 [诊断说明](docs/WIFI_DIAGNOSIS.md)。物理波形与 Seeker/MID360 接收端仍需验收；先前 Seeker 原始 Header 未采用 ESP32 UTC 的现象见 [Header 记录](docs/verification/2026-10-26-seeker-header-sync.md)，本次未复测接收端。
+## 阅读导航
 
-历史版本 **1.1.2** 已重新编译并通过 `/dev/ttyACM0` 分段烧录，启动版本和 ELF 匹配；串口观测中 PPS/MID360 持续输出、Seeker 时间包计数始终为 0，异常为 0，原蓝灯 200 ms 设置保留。见 [本次烧录记录](docs/verification/2026-10-27-seeker-pps-only-flash.md) 和 [验收记录](docs/ACCEPTANCE.md)。物理波形和接收端仍待验收。
+| 我想做什么 | 从这里开始 |
+|---|---|
+| 第一次使用开发板 | [选板与接线](#选板与接线) → [快速开始](#快速开始) → [首次校时与采集](#首次校时与采集) |
+| 弄清一个整秒内发生了什么 | [输出时序与报文](#输出时序与报文) · [校时与故障处理](#校时与故障处理) |
+| 调整热点、指示灯，接入采集程序 | [网页与持久化设置](#网页与持久化设置) · [HTTP 接口](#http-接口) |
+| 自行编译或修改固件 | [源码构建与配置](#源码构建与配置) · [工程结构与测试](#工程结构与测试) · [自动构建与版本发布](#自动构建与版本发布) |
+| 验证同步效果或恢复设备 | [验收方法与实测结果](#验收方法与实测结果) · [故障排查与恢复](#故障排查与恢复) · [版本记录](#版本记录) |
 
-历史版本 **1.1.3** 已取消上电后的 10 秒等待，初始化完成即开始 PPS 和已启用的数据输出；网页校时后的至少 10 秒停发保持不变。已完成回归、编译、分段烧录和真实串口/HTTP 检查，启动约 5 秒时 PPS/MID360 已各发送 5 次，Seeker 时间包仍关闭、异常为 0。见 [立即启动版本烧录记录](docs/verification/2026-10-27-immediate-start-flash.md)。
+## 选板与接线
 
-历史版本 **1.1.4** 已恢复 Seeker 时间包默认发布，保留上电立即输出；已完成回归、构建和分段烧录，真实 HTTP 确认 enabled=true、发送计数增长，3 份在线时间包的 CRC 与时间字段匹配。MID360 记录 1 次丢弃且后续未增加，烧录前也有 1 次；详情见 [Seeker 恢复发布记录](docs/verification/2026-10-27-seeker-restore-flash.md)。
+### 选择固件
 
-历史版本 **1.1.5** 将 Seeker 发送提前至共同上升沿回调内，已重新编译并通过 `/dev/ttyACM0` 分段烧录；启动版本/ELF、在线时间包 CRC 和 Wi-Fi/蓝灯设置回读通过。16 份健康快照记录 Seeker 软件提交延迟 13 µs，Seeker 无丢弃；MID360 启动阶段累计丢弃 1 帧、观察至 80 秒未增加。详见 [烧录记录](docs/verification/2026-10-27-seeker-rise-flash.md)；实现、回退包和物理/接收端待测项目见 [软件验证记录](docs/verification/2026-10-27-seeker-rise-isr.md)。本地 `fast_livo2` 参考在下降沿后唤醒用户态发送；本版是已选择的提前发送策略，接收端兼容性仍需实测。
+项目提供两款 **4 MB Flash 的 ESP32-C3** 生产固件。两板共用同步信号的 GPIO 编号，排针位置、板载灯和日志输出方式不同。先看 PCB 丝印、Flash 和原理图，再选择固件。仅凭 esptool 识别出的 `ESP32-C3` 无法区分板型。
 
-历史版本 **1.1.6** 恢复 1.1.4 的下降沿入队、双通道队列和任务发送逻辑，并在 GPIO5/7 配成输出之前预置串口空闲高电平，覆盖两个 UART 初始化至信号接管的窗口。原协议、校时、立即启动和 HTTP/NVS 接口保持；回归、构建、烧录及物理验收状态见 [本次回退与 TX 初始化修复记录](docs/verification/2026-10-27-fall-tx-idle.md)。
-
-历史版本 **1.2.0** 新增 Gemini 2L 触发：每秒相位为 0、100…900 ms，脉冲下降沿在实际拉高后计数 1,000 µs。校时取消剩余触发、保留当前完整脉冲，并与 PPS/串口统一停发和恢复。网页及 `/api/status` 增加第三路状态。软件验证与硬件待验项目见 [Gemini 触发验证记录](docs/verification/2026-11-13-gemini-trigger.md)。本版已通过 `/dev/ttyACM0` 分段烧录，设备端首页与状态接口验证通过，Wi-Fi 及蓝灯 200 ms 设置保留；物理波形和相机接收仍待实测。
-
-首次部署请阅读 [ESP32-C3 编译与部署完整教程](docs/BUILD_AND_DEPLOY.md)，包含环境安装、编译、USB 烧录、后台配置、Seeker/MID360/Gemini 2L 接线、升级恢复和故障排查。
-
-## 接线
-
-| 功能 | 两板引脚 | 接收端 |
+| 项目 | 合宙 CORE ESP32-C3 经典版 | ESP32-C3 SuperMini |
 |---|---|---|
-| 第一路 PPS | GPIO4 | Seeker PPS 输入 |
-| 第一路 GPZDA TX | GPIO5 | 默认启用，接 Seeker 时间同步串口 RX，9600 8N1 |
-| 第二路 PPS | GPIO6 | MID360 第 8 脚（PPS） |
-| 第二路 GPRMC TX | GPIO7 | MID360 第 10 脚（GPS 输入） |
-| 第三路触发 | GPIO10 | 直接接 Gemini 2L 第 6 脚（VSYNC_IN），相机 1 脚 VCC 接下列 3V3 |
-| 第三路 I/O 电源 | 3V3 稳压电源脚 | 接 Gemini 2L 第 1 脚（VCC），将同步口电平设为 3.3V |
-| 板载指示灯 | CORE D4 为 GPIO12 高有效，SuperMini 为 GPIO8 低有效 | PPS 上升沿指示，无需外接 |
-| 信号地 | GND | 各设备分别共地；Gemini 2L 接第 8 脚 |
+| 脚本参数 | `core` | `supermini` |
+| v0.0.1 固件 | [esp32-sync-core.zip](https://github.com/gloryhry/ESP32-SYNC/releases/download/v0.0.1/esp32-sync-core.zip) | [esp32-sync-supermini.zip](https://github.com/gloryhry/ESP32-SYNC/releases/download/v0.0.1/esp32-sync-supermini.zip) |
+| 板载 PPS 指示灯 | D4，GPIO12，高电平点亮 | GPIO8，低电平点亮 |
+| USB 与应用日志 | 板载 USB 转串口，GPIO21 通过 RMT 输出 115200 8N1 日志 | 原生 USB Serial/JTAG |
+| 核对重点 | 外置 Flash，DIO 接线允许使用 GPIO12 | 确认板载灯接 GPIO8，使用支持数据传输的 USB 线 |
+
+**不要把 CORE 固件烧到 GPIO12 已被 Flash 占用的板卡上。** 参见[合宙硬件资料](https://wiki.luatos.com/chips/esp32c3/board.html)及[双板适配记录](docs/verification/2026-12-28-core.md)。GPIO4–7 已用于同步输出，不能同时作为外接 JTAG。GPIO5 和 GPIO7 都是授时串口 TX，请用 USB 查看调试日志。
+
+### 接线图
+
+断电后接线，按连接器编号和手册中的观察方向核对，插头正面与焊接面可能镜像。各设备使用各自规定的电源，信号地相连。ESP32 输出为 **3.3 V TTL**，不可直接连接 RS-232 或 5 V 电平。
 
 ```text
-                   ESP32-C3
-                   ┌─────────────────┐
-       USB 供电 ────┤ USB             │
-                   │ GPIO4 ──────────┼── PPS   Seeker
-                   │ GPIO5 ──────────┼── RX    Seeker（9600）
-                   │ GPIO6 ──────────┼── PPS   MID360（8）
-                   │ GPIO7 ──────────┼── GPS   MID360（10）
-                   │ GPIO10 ─────────┼── VSYNC_IN  Gemini 2L（6）
-                   │ 3V3 ────────────┼── VCC       Gemini 2L（1）
-                   │ GND ────────────┼── GND   三台设备共地
-                   └─────────────────┘
+ESP32-C3                         接收设备
+GPIO4  ── 1 Hz PPS ────────────► Seeker  PPS
+GPIO5  ── UART0 TX / GPZDA ────► Seeker  时间同步串口 RX
+GND    ───────────────────────── Seeker  GND
+
+GPIO6  ── 1 Hz PPS ────────────► MID360  第 8 脚 PPS
+GPIO7  ── UART1 TX / GPRMC ────► MID360  第 10 脚 GPS 输入
+GND    ───────────────────────── MID360  信号地
+
+3V3    ── 稳压电源 ────────────► Gemini 2L  第 1 脚 VCC
+GPIO10 ── 10 Hz 触发 ──────────► Gemini 2L  第 6 脚 VSYNC_IN
+GND    ───────────────────────── Gemini 2L  第 8 脚 GND
 ```
 
-开发板所有输出为 **3.3V TTL**。Gemini 2L 默认采用 **3V3 电源脚 → 1 脚 VCC、GPIO10 → 6 脚 VSYNC_IN、GND → 8 脚**，同步口设为 3.3V 后直接触发，无需电平转换。VCC 使用稳压电源，按规格书的输入电流 ≥100mA、电源纹波 ≤50mV/AC 核对 3V3 供电余量，不能用普通 GPIO 供电。相机本体仍由 USB 供电；Seeker/MID360 使用各自合规的独立电源。若 VCC 悬空，同步口为默认 1.8V，GPIO10 必须经 3.3V → 1.8V 转换后接入。接头按规格书图 4-14-4 的观察方向核对。不要连接 RS-232 或 5V 电平信号。采用短线、可靠共地、尽量一致的两路长度和负载。开发板输出引脚处的对齐指标不包含线缆传播和雷达内部处理延迟。
+- **Seeker** 按相机资料确认 PPS、RX 和 GND。启用串口时使用 `9600 8N1`。若只接 PPS，接收端还需另行确定日期和整秒编号。
+- **MID360** 按 [Livox Mid-360 手册](https://www.livoxtech.com/mid-360/downloads)核对机身接口。网络连接负责点云传输，GPIO6 和 GPIO7 负责授时。接收端同步设置参见 [Livox 时间同步说明](https://livox-wiki-en.readthedocs.io/en/latest/tutorials/new_product/common/time_sync.html)。
+- **Gemini 2L** 默认将同步口第 1 脚接稳压 3V3，使第 6 脚使用 3.3 V 电平。按规格书核对供电余量（输入电流 ≥100 mA，纹波 ≤50 mV/AC），不要用普通 GPIO 供电。相机本体仍由 USB Type-C 供电和传输数据。若第 1 脚悬空，同步口默认使用 1.8 V，GPIO10 **必须先做 3.3 V → 1.8 V 电平转换**。第 7 脚 `TIMER_SYNC_IN` 用于硬件时间戳清零，本项目不接。详见 [Gemini 2L 电气参数与接口方向](docs/GEMINI_2L_SYNC.md)。
 
-Seeker 默认连接 GPIO4 PPS、GPIO5 时间同步串口 RX 与 GND，接头编号按相机资料核对。MID360 引脚号以 [Livox Mid-360 官方手册](https://www.livoxtech.com/mid-360/downloads) 中机身接口图的观察方向为准，面对线缆插头和焊接面可能互为镜像；按连接器编号核对，不按线色猜测。同步参数见 [Livox 官方同步说明](https://livox-wiki-en.readthedocs.io/en/latest/tutorials/new_product/common/time_sync.html)。GPIO4–7 用于本项目输出，不再用作外接 JTAG；CORE 用板载 Type-C 调试，SuperMini 使用原生 USB Serial/JTAG。
+## 快速开始
 
-## 自动构建与版本发布
+已发布的 [v0.0.1](https://github.com/gloryhry/ESP32-SYNC/releases/tag/v0.0.1) 对应**固件应用版本 1.4.0**。前者是 Git 标签，后者显示在设备网页、`/api/status` 和固件清单中。下例在 Linux 上下载并烧录这个版本，无需本地编译固件。若手动下载，请同时获取该版本的 [SHA256SUMS](https://github.com/gloryhry/ESP32-SYNC/releases/download/v0.0.1/SHA256SUMS)。
 
-推送到 `master` 或 `main` 时，[GitHub Actions](https://github.com/gloryhry/ESP32-SYNC/actions/workflows/firmware.yml) 运行主机、网页、打包和 HTTP 测试，并行编译 CORE 与 SuperMini 的生产固件。两份固件均经过 IRAM 检查、板型与烧录偏移核对和镜像 SHA-256 校验，可在该次运行的 Artifacts 中下载。
+### 1. 获取脚本和固件包
 
-推送任意 Git 标签时，全部测试和双板构建通过后，工作流会在 [Releases](https://github.com/gloryhry/ESP32-SYNC/releases) 发布 `esp32-sync-core.zip`、`esp32-sync-supermini.zip` 和 `SHA256SUMS`。中文说明列出应用版本、板型、烧录注意事项及上一个可达标签以来的提交摘要，首次发布列出最近提交。摘要保留提交标题原文，最多 50 条。使用附注标签时，标签的标题和正文也会写入 Release。
+准备 Git、curl、unzip、Python 3 和可由当前用户运行的 Docker。首次烧录时 Docker 会拉取固定版本的 ESP-IDF 镜像。请在仍可访问互联网时完成下载。只有固件包、希望直接使用 esptool 的用户可参考[部署教程第 9 节](docs/BUILD_AND_DEPLOY.md#9-升级固件与恢复设置)。
 
-首次 GitHub 发布标签为 `v0.0.1`，对应固件应用版本 `1.4.0`。固件内的版本号由 [CMakeLists.txt](CMakeLists.txt) 指定，打标签不会改写它。
-
-按实物板型下载 ZIP，解压后保留 `dist/<板型>/production/` 目录结构，可配合对应版本源码中的 `scripts/flash.sh` 使用。升级时优先分段烧录，**写入合并镜像会覆盖 NVS 配置**。自动构建不包含实物验收。
-
-## 构建与烧录
-
-使用 `./scripts/build.sh core` 或 `./scripts/build.sh supermini`。每次均需指定板型。烧录脚本只写入已打包并通过清单校验的三个分段，不会自动重编译。更改源码后需先构建。板型核验覆盖所选参数、构建配置与清单，不能靠同为 ESP32-C3 的芯片型号识别实物。
-
-构建需 Docker，烧录前校验需主机 Python 3，主机测试还需 C 编译器和 Node.js。构建脚本固定镜像版本及摘要，无需在主机安装 ESP-IDF：
+在新目录中执行。SuperMini 用户将第一行改为 `board=supermini`，后续命令在同一 Bash 终端中运行。
 
 ```bash
-cd /home/glory/Code/ESP32SYNC
-./scripts/test.sh
-./scripts/test-http.sh
-./scripts/build.sh core
+board=core
+tag=v0.0.1
+repo=https://github.com/gloryhry/ESP32-SYNC
+git clone --branch "$tag" --depth 1 "$repo.git" ESP32-SYNC
+cd ESP32-SYNC
+
+archive="esp32-sync-$board.zip"
+curl -fL "$repo/releases/download/$tag/$archive" -o "$archive"
+curl -fL "$repo/releases/download/$tag/SHA256SUMS" -o SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS &&
+  unzip -q "$archive" "dist/$board/production/*" &&
+  python3 scripts/verify_package.py "dist/$board/production" "$board" production
 ```
 
-构建会生成：
+仅下载一个板型时，`--ignore-missing` 允许跳过另一份 ZIP。确认所选文件显示 `OK` 且校验脚本正常退出，再继续。ZIP 内另附 `LICENSE`，示例只解压固件目录。已有源码时也可以[从源码构建](#源码构建与配置)，两种方式生成相同的目录结构。
 
-- `build-core/production/esp32_sync.elf`、`build-core/production/esp32_sync.bin`：可调试 ELF 和应用程序。
-- `dist/core/production/esp32-sync-merged.bin`：从地址 **0x0** 烧录的合并固件。
-- `dist/core/production/bootloader.bin`、`dist/core/production/partition-table.bin`、`dist/core/production/esp32_sync.bin`：独立镜像，偏移与 SHA-256 见 `dist/core/production/manifest.json`。
-- `dist/core/production/pps-disassembly.txt`：PPS/Gemini/LED 单次寄存器写入与 IRAM 引用检查证据。
-- `dist/core/production/sdkconfig.json`、`dist/core/production/manifest.json`：本次实际构建的配置及请求的 Wi-Fi 功率上限。
+### 2. 确认串口并分段烧录
 
-Linux USB 烧录与日志（先用 `ls /dev/serial/by-id/` 或 `ls /dev/ttyACM*` 确定设备）：
+先后在拔出和插入开发板时查看设备列表，确认新增端口。示例使用 `/dev/ttyACM0`，实际也可能是 `/dev/ttyUSB0`。关闭占用目标串口的其他程序。
 
 ```bash
-./scripts/flash.sh core /dev/ttyACM0 flash
-./scripts/flash.sh core /dev/ttyACM0 monitor
+ls -l /dev/serial/by-id/
+port=/dev/ttyACM0
+./scripts/flash.sh "$board" "$port" flash
 ```
 
-CORE 监视器以 115200 8N1 只读打开串口，不单独切换 DTR/RTS。部分串口工具会在打开时意外复位设备。监视器通过 `Ctrl+]` 退出。无法进入下载模式时，按住 BOOT，按下并松开 RESET，然后松开 BOOT；重新确认串口再烧录。容器仅映射指定串口，不使用 `--privileged`。
+`flash` 只写入现有固件包，不会自动编译。脚本核对目标芯片、板型、生产或诊断配置、分段偏移和 SHA-256，再以 460800 波特率写入引导程序、分区表和应用。常规升级保留原分区布局下的 NVS 设置。**从 `0x0` 写入合并镜像会覆盖 NVS，清除热点和指示灯设置。**
 
-也可在已安装 esptool 的主机烧录合并镜像。**合并镜像从 0x0 连续写入，会覆盖 NVS 区域，恢复默认 Wi-Fi 设置和指示灯 300 ms 时长**：
+<details>
+<summary>仅有固件包时，使用 esptool 直接分段烧录</summary>
+
+先校验 ZIP 并解压，在包含 `dist/` 的目录执行。以下命令适用于已安装 esptool 4.12.0 的 Python 环境。请核对板型、串口及 `manifest.json` 中的偏移，选择这一方式后无需再执行上面的 `flash.sh`。
 
 ```bash
-python -m esptool --chip esp32c3 --port /dev/ttyACM0 \
+board=core
+port=/dev/ttyACM0
+fw="dist/$board/production"
+python3 -m esptool --chip esp32c3 --port "$port" \
   write_flash --flash_mode dio --flash_freq 80m --flash_size 4MB \
-  0x0 dist/core/production/esp32-sync-merged.bin
+  0x0 "$fw/bootloader.bin" \
+  0x8000 "$fw/partition-table.bin" \
+  0x10000 "$fw/esp32_sync.bin"
 ```
 
-两款板的固件均按 **4 MB Flash** 配置，分配 2 MB factory app，无 OTA 分区。烧录前核对实际芯片与 Flash 容量。原有 `ESP32-C3/` 资料及 `引脚图.png` 未修改。
+只有明确要恢复默认配置时，才将最后三组地址和文件替换成 `0x0 "$fw/esp32-sync-merged.bin"`。不要将合并镜像和三个分段一起写入。
 
-## 使用后台
+</details>
 
-1. 上电初始化完成后立即启动第一组 PPS 和已启用的数据输出，不再额外等待 10 秒，也无需等待 Wi-Fi 或网页连接。
-2. 连接 **ESP32_SYNC**，默认无密码。终端提示“无互联网”时保持连接。
-3. 打开 **http://192.168.0.1/**。
-4. 首页显示 UTC、UTC+8、共同 PPS 序号、对应报文、Gemini 累计触发数和异常计数。设置页可修改 Wi-Fi、板载指示灯时长、采用浏览器时间或手动输入 UTC+8 日期时间。帮助页包含三路接线图及 Gemini 电平与模式配置。
-
-板载指示灯在每次 PPS 上升沿点亮，默认持续 **300 ms（0.3 秒）**。设置页支持 **0–999 整数毫秒**，0 表示关闭。保存后无需重启 AP，新时长从发布后的下一次 PPS 生效，当前亮灯仍按原截止时间结束；保存 0 也遵循此规则。配置断电保留。保存超时或断连时，页面会提示结果未确认，并在恢复连接后回读设备设置。
-
-AP 地址和网关均为 `192.168.0.1`，子网掩码 `255.255.255.0`。DHCP 分配 `.100–.150`，最多 4 个客户端。AP 只提供本地配置服务，不提供互联网转发。
-
-CORE 在同步启动后等待 150 ms 再初始化无线网络，优先使用 20 MHz 带宽。仅在开机时对 `esp_wifi_start()` 的失败最多重试两次，每次间隔 500 ms，功率设置失败仍停 AP 并报错。Wi-Fi 固定使用 2.4 GHz 信道 1，默认 `CONFIG_SYNC_WIFI_TX_POWER_QDBM=34`，即请求约 8.5 dBm 上限。每次 AP 启动、修改配置和失败回退都会重新设置；实际值见串口 `AP TX power` 回读。该值可通过 `menuconfig` 调整，降低功率是待实机验证的兼容性措施。串口每 5 秒输出运行状态，热点及 DHCP 事件也会记录；日志不包含密码。
-
-SSID 支持有效 UTF-8，长度 1–32 字节，不含控制字符。密码为空时为开放 AP；设置密码时使用 WPA2，要求 8–63 个可打印 ASCII 字符。修改时选择保持原密码、修改密码或清空密码；接口不回传已保存密码。保存完成约 1.2 秒后 AP 重启，三路同步输出持续。应用失败时尝试恢复先前无线与持久化配置，并在状态接口报告错误。
-
-忘记 Wi-Fi 密码时执行下列**恢复操作**。这会清除本项目 NVS 分区内保存的配置，恢复 SSID `ESP32_SYNC`、空密码和指示灯时长 300 ms：
+### 3. 检查启动
 
 ```bash
-./scripts/flash.sh core /dev/ttyACM0 reset-network
-# 随后断电重启开发板
+./scripts/flash.sh "$board" "$port" monitor
 ```
 
-`scripts/flash.sh BOARD PORT flash` 使用分段烧录，保留已有有效配置；合并镜像烧录会覆盖 NVS。启动发现 NVS 分区版本不兼容或无法初始化为空间不足时，会记录日志并重置该 NVS 分区。
+监视器只读打开串口，不主动切换 DTR/RTS，按 `Ctrl+]` 退出。启动日志中检查 `sync_output_start`、`network_start` 和 `web_server_start`。若错过启动阶段，可观察每 5 秒一次的 `health` 日志。稳定运行时，两个相隔约 5 秒的快照中，`pps`、`tx`、`seeker_tx` 通常各增加约 5，`gemini_count` 增加约 50。仅 PPS 模式下 `seeker_tx` 保持 0。
 
-## 时间与输出契约
+## 首次校时与采集
 
-- 每次启动初始化完成后立即输出，未校时的首个 PPS 标识 `2026-01-01 00:00:00 UTC`，校时结果不写入 Flash，断电不保持时钟。
-- 两路 PPS 周期均为 1,000,000 µs。1 MHz GPTimer 按绝对整秒排程。一次 W1TS 写入同时拉高 GPIO4、GPIO6、GPIO10。GPIO4 以实际拉高后的计数为起点，5,000 µs 后单独拉低。GPIO6 在计划整秒后 100,000 µs 单独拉低。物理脉宽与 ≤1 µs 边沿差需测量。
-- 第三路 GPIO10 固定启用，周期 100,000 µs，目标高电平 1,000 µs，每个 PPS 周期在计划起点的 0、100…900 ms 触发。后续槽位采用绝对排程，下降沿基于拉高后的实际计数；ISR 延迟会影响物理波形，目标脉宽与抖动须实测。相机独立事件不推进 PPS 状态机。
-- 第一路默认启用 `CONFIG_SYNC_SEEKER_TIME_PACKET`。UART0 → GPIO5，9600 8N1，无流控。GPIO4 下降沿后立即入队，38 字节 GPZDA 传输约 39.58 ms。关闭时保留 5 ms PPS，GPIO5 空闲高电平，报文为空、发送计数为 0。
-- 第二路 UART1 → GPIO7，9600 8N1，无流控；在实际沿后计数加 20 ms 通知发送原有 GPRMC。70 字节传输约 72.917 ms，正常约在沿后 93 ms 完成。
-- 第二路提交允许沿后 10,000–49,900 µs，预留 100 µs 给检查至首字节写入；物理首字节验收窗口为 10–50 ms。第一路从计划整秒计算，在 100 ms 截止前也预留 100 µs，仅允许偏移小于 99,900 µs 时提交。超窗、旧版本、旧序号或 FIFO 忙的帧直接丢弃，不补发。
-- 容量为 2 的事件队列携带通道和 PPS 快照，也承载校时控制唤醒；控制事件不计入串口计数或丢弃统计，队列已满时现有事件保证唤醒。唯一发送任务直接填写已启用通道的硬件 FIFO，不使用 UART 软件发送环；有发送在途时每次最多等待 1 ms，分别检查已启用 UART 的完成和 150 ms 超时。
-- GPZDA 和 GPRMC 都标识本次上升沿的 UTC 整秒。两路 UART 使用各自的硬件 FIFO，第二路无需等第一路发完。校时请求到达时，即使两路 UART 已空闲，GPIO6 的最后一次下降沿也会唤醒发送任务检查能否开始停发。
-- 指示灯使用实际 PPS 上升沿后的独立熄灯截止时间，熄灯事件不推进主状态机。校时保留当前亮灯截止时间；接近 1 秒的设置可能被下一 PPS 延长，不保证固定灭灯间隙。
-- ISR、控制函数及其数据保持 IRAM/cache-safe 配置。UART0 专用于 Seeker，应用保留 USB Serial/JTAG 控制台。CORE 通过 RMT 在 GPIO21 向板载 USB 转串口芯片异步输出日志，队列拥塞时丢弃日志并记录 log_drops。
-- 校时补偿请求排队和停发的全部耗时。接受请求后取消剩余 Gemini 上升沿，保持当前高脉冲完整。先等 PPS 与 Gemini 均拉低、本周期已启用报文均完成或丢弃、对应 UART 均空闲，再停发至少 10 秒，于新 UTC 整秒统一恢复（静默约 10–11 秒）。期间不会产生后续旧时间 PPS。若在首个 PPS 前收到校时请求，同样遵循校时停发至少 10 秒的规则。`time_pending` 保持到首次新时间 PPS，期间重复请求返回 409；`calibration_count` 在该上升沿增加。
-- PPS 或 Gemini 事件迟到超过 5 ms、排程失败或已启用 UART 超过 150 ms 未完成时，两路 PPS 与 GPIO10 停在低电平、指示灯熄灭；保存设置不会恢复故障输出。单独熄灯事件迟到时立即熄灯，不计入主时序迟到统计。Gemini 不补发旧槽位；校时因日期越界失败后，从原时基下一次 PPS 的槽位 0 恢复。
+1. **先启动 ESP32。** 初始化完成后立即输出，无需等待热点、浏览器或接收设备。若 Seeker 需要真实日期，暂缓给它上电。
+2. **连接热点。** 首次启动时连接 `ESP32_SYNC`，默认无密码。终端提示“无互联网”时保持连接，用浏览器打开 [http://192.168.0.1/](http://192.168.0.1/)。升级后若保留了 NVS，请使用此前保存的热点名称和密码。
+3. **设置时间。** 进入“设置 → 统一校准三路输出”，选择“采用浏览器当前时间”，或按 **UTC+8** 手动输入。先确认手机或电脑的系统时钟正确。设备内部和串口报文始终使用 UTC。
+4. **等待输出恢复。** 校时会中断三路输出至少 10 秒，建议在采集前完成。待首页恢复运行，确认 `time_pending=false`、`wait_reason=none`、`time_error=ESP_OK`，且 `calibration_count` 增加。检查 GPZDA 的 UTC 日期和秒数连续更新。
+5. **启动接收设备并检查原始数据。** 先确认设备采用了预期时间基准，再开始录制。网页上能看到发送计数，只说明 ESP32 端的运行情况。
+
+| 接收端 | 配置与检查 |
+|---|---|
+| Seeker | 在本项目记录的 ROS1 环境中，用 `roslaunch seeker 1seeker_nodelet.launch time_sync:=false` 关闭主机软件授时，并用 `rosparam get /seeker_node/time_sync` 回读。分别核对 SDK 图像、IMU 和 ROS Header 的日期、递增性及重复时间戳。若仍沿用旧日期，保持已校时的 ESP32 供电，单独重启相机，等待 USB 重新枚举后重开驱动。 |
+| MID360 | 排除同一网络上 PTP 主时钟的影响。在 Livox Viewer 中检查 GPS 同步状态，或检查点云包头 `timestamp_type=2`，同时保存原始时间戳。 |
+| Gemini 2L | 按下节设置硬件触发。检查实际帧间隔约 100 ms，校时停发时停止触发，恢复后重新出帧。时间戳使用哪个时钟仍需在采集端确认。 |
 
 ### Gemini 2L 外部触发
 
-依据用户提供的《Orbbec Gemini 2 系列产品规格书》V1.7（2024-03-16），默认将 **ESP32 稳压 3V3 接第 1 脚 VCC，GPIO10 直接接第 6 脚 `VSYNC_IN`，GND 接第 8 脚**。VSYNC_IN 上升沿有效，持续 1 ms 即可，与当前固件目标脉宽一致。第 7 脚 `TIMER_SYNC_IN` 用于硬件时间戳清零，本方案不连接；触发与清零信号均不携带 UTC 日期时间。完整电气参数、引脚定义和规格书页码见 [Gemini 2L 同步说明](docs/GEMINI_2L_SYNC.md)。
+在 Viewer 或采集程序中使用 [Orbbec 硬件触发模式](https://github.com/orbbec/Multi-Device-Synchronization-Example/blob/v2-main/docs/Gemini2Series.md#33-hardware_triggering-mode)，配置如下。
 
-使用 [奥比官方同步示例](https://github.com/orbbec/Multi-Device-Synchronization-Example/blob/v2-main/docs/Gemini2Series.md) 或 Viewer 设置：
+| 参数 | 设置 | 含义 |
+|---|---|---|
+| 同步模式 | `OB_MULTI_DEVICE_SYNC_MODE_HARDWARE_TRIGGERING` | 等待外部上升沿 |
+| `framesPerTrigger` | `1` | 每次触发采集一帧 |
+| `trigger2ImageDelayUs` | `0` | 不附加触发延迟 |
+| `triggerOutEnable` | `false` | 关闭向下游设备输出触发 |
+| 启用的 IR、深度、彩色流 | 统一选支持的 **30 fps** 档位 | 外部输入为 10 Hz，目标实际采集约 10 fps |
 
-- 模式 `OB_MULTI_DEVICE_SYNC_MODE_HARDWARE_TRIGGERING`；`framesPerTrigger=1`，`trigger2ImageDelayUs=0`，`triggerOutEnable=false`。
-- 启用的 IR、深度和彩色流统一采用设备支持的 **30 fps** 档位。规格书表 4-13-2 对应最小触发间隔 **80 ms**、最高 **12 Hz**；本项目 **10 Hz / 100 ms** 满足要求，接收端应验证实际采集约 **10 fps**，以及校时停发期间停止采集、恢复后继续。不要将固定流帧率设为 10 fps 来匹配 10 Hz 触发：该档位的被动触发间隔须 ≥250 ms，最高仅 4 Hz。
-- `/api/status.gemini_trigger` 包含 `enabled=true`、`pin=10`、`period_us=100000`、`high_us=1000`、`high`、累计上升沿 `count`、最近触发所属 `pps_sequence`、0–9 的 `pulse_index` 与 `generation`。首次触发前 `count=0`，其余关联字段尚无有效触发含义。
-- `enabled` 表示固定配置已启用，校时/故障期间仍为 true；结合 `running`、`wait_reason` 判断是否停发。`high` 是 GPIO 的软件驱动快照，计数不证明相机实际收到触发；HTTP 轮询无需也无法展示每个 1 ms 脉冲。
+为什么不选 10 fps 档位？按 [Gemini 2L 规格书 V1.7 的触发间隔表](docs/GEMINI_2L_SYNC.md#相机配置与-10-hz-触发间隔)，30 fps 档位允许的最小间隔为 80 ms，最高 12 Hz，能接收本项目间隔 100 ms 的触发。10 fps 档位要求至少 250 ms，最高只有 4 Hz。
 
-接线与网页帮助说明于 2026-11-23 更新，已重新编译并通过 `/dev/ttyACM0` 分段烧录；设备 Flash 回读的新版帮助与源码一致，Wi-Fi 和指示灯设置保留，详见 [本次编译与烧录记录](docs/verification/2026-11-23-gemini-sync-flash.md)。物理波形和相机接收仍待实测。后续修改网页仍需重新构建并烧录应用。
+## 输出时序与报文
+
+### 一个整秒内发生了什么
+
+PPS 负责标记“这一秒从何时开始”，串口报文负责说明“这是 UTC 的哪一秒”。两条报文即使在不同时间发出，也引用同一个 PPS 快照。下表以正常运行、两路串口均启用为例，时间为设计目标，实际延迟需在引脚处测量。
+
+| 相对整秒 | GPIO 与串口事件 |
+|---|---|
+| 0 ms | 一次写入 `GPIO_OUT_W1TS_REG`，同时拉高 GPIO4、GPIO6、GPIO10。记录本秒序号、UTC 和时间版本，按设置点亮指示灯。 |
+| 约 1 ms | GPIO10 拉低，结束相机第 0 个触发脉冲。 |
+| 约 5 ms | GPIO4 拉低，通知发送任务将 GPZDA 写入 UART0。 |
+| 约 20 ms | 将 GPRMC 写入 UART1。此时 UART0 通常仍在发送，两路硬件可并行工作。 |
+| 约 45 / 93 ms | 正常情况下，GPZDA / GPRMC 分别发完。 |
+| 100 ms | GPIO6 拉低，GPIO10 发出本秒第 1 个触发。 |
+| 200–900 ms | GPIO10 每隔 100 ms 再触发一次，至第 9 个。默认指示灯在约 300 ms 熄灭。 |
+| 1,000 ms | 下一秒开始，PPS 序号增加，Gemini 槽位回到 0。 |
+
+[输出驱动](main/sync_output.c)使用 1 MHz 向上计数的 GPTimer，优先级为 3。首次报警设在计数值 1，避开零点。主状态机、Gemini 触发和 LED 共用定时器，每次选择最早的截止时间。相机和 LED 的独立事件不会推进 PPS 序号。
+
+- **按计划整秒排程**。下一次 PPS、GPIO6 的下降沿以及本秒后续相机上升沿都以计划整秒为基准。某次回调的延迟不会直接加到后续每个周期。
+- **按拉高后的计数控制短脉冲**。写高后立即读取定时器，GPIO4 和 GPIO10 分别以该读数加 5,000 µs、1,000 µs 安排下降沿。GPIO6 在计划整秒后 100,000 µs 拉低，两种脉宽的计算基准不同。
+- **在任务中编码和发送**。中断只传递通道与时间快照，长度为 2 的静态队列还承载校时唤醒。`sync_tx` 任务检查序号、时间版本、发送窗口和硬件 FIFO 空间，再一次写入整条报文。有发送在途时，任务最多等待约 1 ms 就再次检查完成状态。
 
 ### Seeker 时间包
 
-本节适用于默认启用 `CONFIG_SYNC_SEEKER_TIME_PACKET` 的固件；关闭该选项时不发送以下报文。
-
-实现与 Seeker 外部参考源码 `usb/uart.c` 的 UART 模式对应。首秒报文如下，末尾的 `\r\n` 表示两个实际字节 0D 0A。
+应用 1.4.0 默认在 GPIO5 发送 **GPZDA，9600 8N1，无流控**。旧版 115200 二进制时间包已移除，接收程序和解析脚本需要同步更新。以下是未校时首秒的实际编码，末尾的 `\r\n` 表示两个字节 `0D 0A`。
 
 ```text
 $GPZDA,000000.00,01,01,2026,00,00*60\r\n
 ```
 
-时间字段为 UTC `hhmmss.00`，随后为日、月、四位年份和固定的 `00,00`。校验值是 `$` 与 `*` 之间正文各字节的异或，输出两位大写十六进制。接收程序解析日期和秒数，chronyd 使用 PPS 上升沿校时。参考主机以目标整秒后 100 ms 为启动发送的过期界限，接收解析器没有这个检查。
+字段依次为 UTC 时间 `hhmmss.00`、日、月、四位年份和两个固定为 `00` 的本地时区字段。包含 CRLF 共 38 字节，按每字节 10 位计算，传输时间约 39.58 ms。关闭 `CONFIG_SYNC_SEEKER_TIME_PACKET` 后，GPIO4 仍输出 5 ms PPS，GPIO5 保持空闲高电平，`seeker_uart.enabled=false`，最近报文为空，发送计数为 0。
 
-`/api/status` 的 `seeker_uart.last_sentence` 取代 `last_packet_hex`。保留 `sec`（本次整秒）和 `nsec`（固定 0），`packet_size=38`。分别读取 `seeker_uart` 与 `uart` 下的 `pps_high_us` 和 `pps_high`。旧字段 `pps.high_us` 与 `pps.high` 对应持续时间较长的 GPIO6。
+### MID360 时间包
 
-`GPRMC` 状态 `A`、零坐标及零速度是为了生成有效的模拟同步输入，不代表真实定位。浏览器系统时钟、Wi-Fi 延迟和晶振漂移会影响绝对 UTC 精度。
+GPIO7 使用 **GPRMC，9600 8N1，无流控**。以下示例与上面的 GPZDA 对应同一个整秒。
 
-首页默认显示 Seeker 时间包，`seeker_uart.enabled=true`，发送计数持续增加；关闭时间包时才显示“仅 PPS”、内容为空且计数为 0。启用时间包时，PPS、Seeker 时间包与 GPRMC 分别带自己的序号；在本周期报文尚未发送前，最近报文仍可属于前一周期。毫秒显示是根据设备快照插值得到，断连后停止推算并标记失效。软件提交延迟不等于物理 TX 首位测量；发送成功不代表接收设备已锁定。
-
-## HTTP 接口
-
-所有接口仅用于本地 AP，无管理员账号。POST 要求 `Content-Type: application/json`，正文 1–1024 字节；拒绝重复字段、空字符、额外字段、错误类型和过度嵌套。若带 Origin，必须为设备的 `http://192.168.0.1` 或 `http://192.168.0.1:80`。
-
-| 接口 | 行为 |
-|---|---|
-| `GET /api/status` | UTC/单调时间、时间来源、运行状态、`wait_reason`、`resume_in_ms`、校时版本、共同 PPS、`gemini_trigger`（第三路触发）、`uart`（第二路 MID360）、`seeker_uart`（第一路可选 GPZDA，`enabled` 表示是否启用）及独立计数、异常计数、AP 应用状态、`led: {pin, on, duration_ms}` |
-| `GET /api/config` | `ssid`、`password_set`、`applying`、`led_duration_ms`，不包含密码 |
-| `POST /api/config` | `ssid` 与 `password_action`（`keep` / `replace` / `clear`）；仅 replace 时提供 `password` |
-| `POST /api/time` | 整数 `utc_ms` 与 `source`（`browser` / `manual`），作用于三路 |
-| `POST /api/led` | 唯一字段 `led_duration_ms`，整数 0–999；保存成功后发布运行配置，不重启 AP |
-
-示例：
-
-```bash
-curl http://192.168.0.1/api/status
-curl -H 'Content-Type: application/json' -d '{"ssid":"ESP32_SYNC","password_action":"keep"}' \
-  http://192.168.0.1/api/config
-curl -H 'Content-Type: application/json' -d '{"utc_ms":1767225600000,"source":"manual"}' \
-  http://192.168.0.1/api/time
-curl -H 'Content-Type: application/json' -d '{"led_duration_ms":300}' \
-  http://192.168.0.1/api/led
+```text
+$GPRMC,000000.000,A,0000.0000,N,00000.0000,E,0.00,0.00,010126,,,A*6A\r\n
 ```
 
-Wi-Fi/校时 POST 成功返回 `202 Accepted`；LED POST 成功返回 `200 OK` 和接受的 `led_duration_ms`。校时或网络变更繁忙返回 409；输入错误 400、来源错误 403、长度错误 413、媒体类型错误 415；Flash 保存失败 500。LED 保存失败时运行配置不变；响应丢失时应 GET 回读，同值重试幂等。`202` 表示已接收，实际恢复以状态接口为准；`running=true` 表示引擎健康，包含正常等待。`wait_reason` 为 `boot`（短暂输出初始化）、`drain`（等待当前输出完整结束）、`time`（校时停发）或 `none`；初始化/校时等待的 `resume_in_ms` 是距预定下一 PPS 的剩余毫秒，向上取整，其余为 0。等待时设备时钟继续推进；若校时请求在等待期间越过 2099 年末或输出停止，`time_error` 报告失败。
+UTC 时间格式为 `hhmmss.000`，日期为 `ddmmyy`。包含 CRLF 共 70 字节，传输时间约 72.92 ms。状态 `A`、零坐标、零速度和零航向仅用于生成模拟授时报文，不能作为真实定位数据。
 
-两个 GET 的 LED 时长均表示供后续 PPS 使用的已发布配置；当前亮灯仍可能沿用上一个时长。`led.on` 是 GPIO 的软件驱动状态，不是光学反馈。LED 与 Wi-Fi 分别保存为 NVS `sync` 命名空间的 `led_ms_v1` 和 `wifi_v1`，网络回退只恢复 Wi-Fi 配置。
+两种报文都按 NMEA 格式校验。取 `$` 和 `*` 之间的所有 ASCII 字节（含逗号、不含两个分隔符）逐字节异或，将结果写成两位大写十六进制数。实现见 [sync_core.c](main/sync_core.c) 中的 `sync_format_zda()` 和 `sync_format_rmc()`。
 
-## 验证与工程结构
+### 发送窗口与丢弃条件
 
-- `main/sync_core.*`：可在主机测试的时间状态机、GPRMC、Seeker 编码和配置校验。
-- `main/sync_output.*`：GPTimer ISR、三路整秒首沿及 Gemini 独立触发、指示灯指示、双 UART 非阻塞 TX、同步校时。使用固定 IDF 版本的芯片寄存器与 UART LL；升级 SDK 需重新核对 HAL 和生成指令。
-- `main/settings.*`：共享 NVS 初始化/恢复、指示灯设置加载和提交后发布。
-- `main/network.*`：AP、DHCP、NVS、异步配置应用及回退。
-- `main/web_server.c`、`main/web/`：HTTP 接口和离线中文网页，静态资源直接嵌入固件。
-- `tests/test_core.c`：10,000 个绝对周期、时间快照、截止时间、前后校时、跨日/月/年/闰日、NMEA 校验和、配置边界。
-- `tests/test_output.c`：实际输出 ISR 与发送任务的默认双协议/可选仅 PPS 两种配置、双 UART 路由、窗口/FIFO/积压/旧帧、统一校时屏障、LED/PPS/Gemini 交错和故障，以及每种 Seeker 配置下 10,000 周期/100,000 个相机脉冲、校时取消/唤醒/恢复；硬件和 SDK 通过主机替身驱动。
-- `tests/test_settings.c`：实际设置模块的默认值、恢复、存储失败和提交顺序；NVS 使用主机替身。
-- `tests/test_network.c`：实际网络模块在 34/60 qdBm 下的启动、更新、失败回退、配置存储和事件日志；无线与 NVS 使用替身。
-- `diagnostics/softap/`、`tests/test_ap_probe.c`：独立开放热点 `ESP32_SYNC_DIAG`，用于隔离输出、网页和保存的 Wi-Fi 配置；测试包含不自动擦除 NVS 的失败路径。
-- `tests/test_package_firmware.py`：旧构建拒绝打包、生产/诊断包区分、构建参数与摘要、合并失败保留原包。
-- `tests/test_http.c`：使用实际 HTTP 处理器和固定 SDK 的 cJSON，替换运输层及硬件；验证分段请求、错误类型、重复键、长度/深度限制、密码不回传、保存失败及繁忙响应。
-- `tests/test_time.cjs`：浏览器 UTC+8 转换及日期边界。
-- `tests/test_led_ui.cjs`：实际网页代码的双路报文/计数展示、DOM ID、配置加载、编辑/保存竞态、错误与未知结果回读、边界及 AP 隔离。
-- `scripts/check_iram.py`：检查 ELF 中关键函数的 IRAM 位置、PPS/LED 掩码和各 GPIO 函数恰好一次 store。
+| 通道 | 提交条件 | 引脚测量重点 |
+|---|---|---|
+| Seeker | GPIO4 已拉低，沿后至少 5,000 µs，且相对**计划整秒**偏移小于 99,900 µs | GPIO5 首个起始位在 GPIO4 下降沿之后，报文标识刚过去的整秒 |
+| MID360 | 相对**拉高后读取的计数**延迟 10,000–49,900 µs，目标 20,000 µs | GPIO7 首个起始位相对 GPIO6 上升沿在 10–50 ms 内 |
 
-网页可在主机通过模拟接口预览，**不会控制真实设备，也不验证硬件时序**：
+两路都预留 100 µs 给检查和写入。已过期、序号或时间版本不匹配、队列已满、串口忙或 FIFO 空间不足时，固件丢弃相应报文，不在后续周期补发。`tx_delay_us` 记录软件提交时刻与共沿后计数的差，无法替代引脚首位测量。
+
+## 校时与故障处理
+
+### 校时期间为什么会停发
+
+如果直接在高脉冲或串口报文中途切换日期，接收端可能把旧边沿与新时间对应起来。固件先结束当前周期中必须完成的输出，再切换时基。改变 Wi-Fi 或 LED 设置不会触发这段停发。
+
+| 阶段 | `wait_reason` | 输出和状态变化 |
+|---|---|---|
+| 启动 | `boot` | 等待首次报警。正常启动没有额外 10 秒等待。 |
+| 正常输出 | `none` | `running=true`，每秒形成新的 PPS 快照。 |
+| 收到校时请求 | `drain` | `time_pending=true`。取消尚未开始的相机触发，保留当前高脉冲，等待 PPS、相机脉冲结束及本周期报文完成或丢弃。输出已空闲时可直接进入下一阶段。 |
+| 等待新整秒 | `time` | 两个串口已空闲，安装新时间基准，`generation` 增加。静默至少 10 秒，向上对齐新的 UTC 整秒。 |
+| 恢复 | `none` | 新时间的第一个 PPS 与相机槽位 0 同时开始，`time_pending=false`，`calibration_count` 增加。 |
+
+设备记录收到请求时的定时器值，计入排队、等待当前输出结束和静默期间经过的时间。静默通常为 10 到不足 11 秒，请求到恢复的总时长还包含前面的等待。网页显示的时钟在此期间继续推进。浏览器时钟、请求到达前的网络延迟和板载晶振漂移都会影响绝对 UTC 精度。
+
+校时未结束时重复提交将收到 `409`。若等待后的目标整秒超过 2099 年末，`time_error` 会报告错误，时基切换失败。读取 `running`、`time_pending`、`time_error` 和计数变化共同判断结果，不要只看 HTTP `202` 或倒计时。
+
+### 何时需要重启
+
+PPS 主状态机或 Gemini 定时事件迟到超过 5 ms、关键计数读取或重新设置报警失败、在途 UART 超过 150 ms 仍未完成，均可使输出引擎停机。固件拉低 GPIO4、GPIO6、GPIO10，熄灭指示灯，停止调度，`running=false`。LED 单独延迟熄灭不会触发这项保护。
+
+故障时先保存 `/api/status` 和串口日志，再排查并重启。保存 LED 设置不会重新启动输出。热点或网页初始化失败则可能出现相反情况，即网页不可用，PPS 仍然运行。
+
+## 网页与持久化设置
+
+网页资源编译进固件，无需外部网络。**首页**显示 UTC、UTC+8、PPS 序号、两路报文、相机触发和异常计数。**设置**提供 Wi-Fi、时间和板载灯控制。**帮助**提供接线和排查说明。页面在每次状态请求结束约 250 ms 后再次轮询，毫秒时钟由快照插值，断连后停止推算。短至 1 ms 的脉冲通常无法靠网页轮询直接看到。
+
+| 项目 | 默认值与范围 | 何时生效 |
+|---|---|---|
+| 热点名称 | `ESP32_SYNC`，有效 UTF-8，1–32 **字节**，不含 ASCII 控制字符 | 保存约 1.2 秒后重启热点，按新配置重连 |
+| 密码 | 默认开放，启用 WPA2 时为 8–63 个可打印 ASCII 字符 | 可保留、替换或清空，接口不返回明文 |
+| 网络 | 2.4 GHz，信道 1，地址及网关 `192.168.0.1`，掩码 `255.255.255.0` | DHCP 地址池 `192.168.0.100–150`，最多 4 个客户端，不转发互联网流量 |
+| PPS 指示灯 | 默认 300 ms，可设 0–999 整数毫秒，0 关闭 | 保存成功后的下一次 PPS 生效，当前亮灯仍按原时长结束 |
+| 设备时间 | UTC 2000–2099 年，网页手动输入按 UTC+8 解析 | 校时后统一恢复，重启后回到固定起点 |
+
+热点没有独立的管理员账号，接入热点的客户端可调用配置接口。建议首次设置时为热点添加密码。修改 Wi-Fi 失败时，固件尝试恢复上一份无线配置和存储记录，可查看 `ap_error` 及串口回退日志。只修改 LED 不会断开热点，接近 1 秒的亮灯时长也不保证固定的灭灯间隙。
+
+NVS 的 `sync` 命名空间分别用 `wifi_v1` 和 `led_ms_v1` 保存网络与亮灯时长。LED 先写入并提交 NVS，再更新运行配置。若保存请求超时，请重新连接并回读配置。启动时若 NVS 空间耗尽或版本不兼容，固件会记录日志并重置该分区。若存储仍不可用，固件尝试用默认亮灯时长启动同步输出，跳过热点和网页初始化。
+
+<details>
+<summary>查看历史网页截图和本机预览方式</summary>
+
+当前界面可用 Python 3 在本机预览。运行后打开 [http://127.0.0.1:18765/](http://127.0.0.1:18765/)，按 `Ctrl+C` 退出。预览服务使用模拟 API，不连接开发板，不复现硬件时序或真实校时停发。
 
 ```bash
 python3 tests/preview_server.py
-# 浏览器打开 http://127.0.0.1:18765/；Ctrl+C 退出
 ```
 
-界面预览（模拟接口）：
+以下为早期模拟页面，旧版协议字段与当前版本有差异。
 
-![双协议后台预览，数据来自模拟接口](docs/dual-protocol-preview.png)
+![历史双协议状态页模拟界面](docs/dual-protocol-preview.png)
 
-[390 像素移动端预览](docs/dual-protocol-mobile-preview.png) · [历史双 GPRMC 页面](docs/web-preview.png)
+[移动端预览](docs/dual-protocol-mobile-preview.png) · [历史双 GPRMC 页面](docs/web-preview.png) · [指示灯设置示意](docs/led-settings-preview.png)
 
-板载指示灯设置示意（历史模拟截图，300 ms 保存成功）：
+</details>
 
-![板载指示灯设置预览，数据来自模拟接口](docs/led-settings-preview.png)
+## HTTP 接口
 
-硬件验收步骤、记录项目和目前完成状态见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。
+基地址为 `http://192.168.0.1`，端口 80。以下示例在已连接开发板热点的终端运行，`--noproxy '*'` 避免把设备请求发往系统代理。网页与脚本使用同一组[HTTP 处理器](main/web_server.c)。
+
+### 读取状态和配置
+
+```bash
+base=http://192.168.0.1
+curl --noproxy '*' -fsS "$base/api/status" | python3 -m json.tool
+curl --noproxy '*' -fsS "$base/api/config" | python3 -m json.tool
+```
+
+`GET /api/config` 返回 `ssid`、`password_set`、`applying` 和 `led_duration_ms`。`GET /api/status` 返回完整快照，字段按以下方式解读。
+
+| 字段或对象 | 如何使用 |
+|---|---|
+| `board`、`version` | 应用报告的编译板型 `CORE` 或 `SuperMini` 和应用版本。不能用它自动识别 PCB。 |
+| `utc_ms`、`uptime_ms`、`time_source` | 当前 Unix 毫秒时间、定时器运行毫秒数、时间来源（`boot` / `browser` / `manual`）。校时可使 UTC 前跳或后跳，观察连续运行时间用 `uptime_ms`。 |
+| `running`、`wait_reason`、`resume_in_ms` | 引擎健康状态、等待阶段和距预定 PPS 的剩余毫秒数。仅 `boot`、`time` 阶段显示向上取整的剩余时间。`running=true` 也可能正在正常停发等待。 |
+| `time_pending`、`time_error`、`generation`、`calibration_count` | 请求是否仍在处理、错误名、时基版本、已在新整秒恢复的校时次数。 |
+| `pps` | `sequence` 为共同上升沿序号，`utc_ms` 为该沿标识的 UTC 整秒，`pins=[4,6]`。兼容字段 `high`、`high_us` 只描述 GPIO6。 |
+| `seeker_uart` | GPIO5 的 GPZDA。`enabled` 表示是否发送，`packet_size=38`，`sec` 为 UTC 整秒，`nsec=0`。`last_sentence` 取代了旧版的 `last_packet_hex`。 |
+| `uart` | 保留历史对象名，专指 GPIO7 的 MID360 GPRMC。`utc_ms` 是最近提交报文对应的整秒。 |
+| `gemini_trigger` | `enabled`、`pin`、`period_us`、`high_us`、`high` 描述配置和驱动状态。`count` 累计上升沿，`pps_sequence`、`pulse_index`（0–9）、`generation` 标识最近触发。首次触发前先看 `count`。 |
+| `led` | `pin`、`on`、`duration_ms` 分别为引脚、驱动状态和下一次亮灯采用的时长。 |
+| `counters` | `dropped`、`queue_drops`、`tx_errors` 为两路串口合计。队列丢弃已计入 `dropped`。`timer_faults` 记录引擎故障，`max_alarm_late_us` 记录定时事件最大响应迟到量。 |
+| `ap_applying`、`ap_error` | 热点是否正在应用配置、最近一次应用或保存的错误名。 |
+
+两个串口对象均提供 `protocol`、`pins`、`baud`、`pps_pin`、`pps_high`、`pps_high_us`、`target_delay_us` 和 `tx_delay_us`，以及独立的 `dropped`、`queue_drops`、`tx_errors`。`high` 和 `pps_high` 都是软件驱动快照，不能用来判定物理引脚电压或接收端锁定状态。
+
+**读数示例**。假设正在输出第 101 秒，距离共沿约 10 ms。此时 `pps.sequence` 已是 101，`seeker_uart.sequence` 可能已是 101，`uart.sequence` 仍是 100。两路 `count` 也可能都只有 100。原因是 `sequence`、`generation` 和 `last_sentence` 在写入 FIFO 时更新，`count` 要等硬件发送完才增加。持续观察多个周期，并检查丢弃和错误计数是否增长。
+
+### 提交设置
+
+POST 正文为 1–1,024 字节的 JSON 对象。`Content-Type` 接受 `application/json` 或 `application/json; charset=utf-8`。若带 `Origin`，须为 `http://192.168.0.1` 或 `http://192.168.0.1:80`。禁止重复键、额外字段、空字符和超过 4 层的嵌套。
+
+| 请求 | 必需字段 | 成功响应 |
+|---|---|---|
+| `POST /api/time` | `utc_ms` 为 946684800000–4102444799999 的整数，`source` 为 `browser` 或 `manual`。两种来源都传 UTC 毫秒。 | `202`，等待校时完成 |
+| `POST /api/config` | `ssid` 和 `password_action`。`keep` 保留密码，`clear` 清空密码，仅 `replace` 要求另传 `password`。 | `202`，等待热点重启并重连 |
+| `POST /api/led` | 唯一字段 `led_duration_ms`，0–999 的整数 | `200`，返回保存的时长和消息 |
+
+下面三条操作按需单独执行。校时会使输出暂时中断，修改热点会断开当前网络。校时示例从当前主机读取时间，请先核对主机时钟。
+
+```bash
+base=http://192.168.0.1
+
+# 使用主机当前 UTC 毫秒校时
+utc_ms=$(python3 -c 'import time; print(time.time_ns() // 1000000)')
+curl --noproxy '*' -i -H 'Content-Type: application/json' \
+  -d "{\"utc_ms\":$utc_ms,\"source\":\"manual\"}" "$base/api/time"
+
+# 设置下一次 PPS 的亮灯时长
+curl --noproxy '*' -i -H 'Content-Type: application/json' \
+  -d '{"led_duration_ms":300}' "$base/api/led"
+
+# 修改热点名称，保持原密码
+curl --noproxy '*' -i -H 'Content-Type: application/json' \
+  -d '{"ssid":"ESP32_SYNC","password_action":"keep"}' "$base/api/config"
+```
+
+| 响应码 | 检查项 |
+|---|---|
+| `400` | JSON 格式、字段名、类型、日期范围、SSID 字节数和密码规则 |
+| `403` / `415` | 请求来源 / 媒体类型不匹配 |
+| `408` / `413` | 正文接收不完整 / 为空或超出长度限制 |
+| `409` | 已有校时请求、输出引擎停止，或上一份 Wi-Fi 配置仍在应用。先读状态再决定是否重试。 |
+| `500` | 存储或服务端错误。查看返回的 `message` 和日志，LED 保存失败时运行配置保持不变。 |
+
+## 源码构建与配置
+
+### 使用仓库脚本
+
+建议使用 Linux、Docker、Git 和 Python 3。主机测试还需要支持 ASan/UBSan 的 C 编译器和 Node.js（CI 使用 24）。[构建脚本](scripts/build.sh)通过 [board.sh](scripts/board.sh) 固定 `espressif/idf:v5.5.5` 的镜像摘要，指定 `IDF_TARGET=esp32c3`，以当前用户的 UID/GID 运行。编译缓存位于临时容器的 `/tmp/esp32-sync-ccache`，项目构建目录保留在主机。
+
+从默认分支开始开发时，在空目录执行以下命令。已有本地仓库时，从项目根目录直接执行测试与构建即可。
+
+```bash
+git clone https://github.com/gloryhry/ESP32-SYNC.git
+cd ESP32-SYNC
+./scripts/test.sh
+./scripts/test-http.sh
+./scripts/build.sh core
+./scripts/build.sh supermini
+```
+
+两种板型可以单独构建。脚本执行 `idf.py build size`、检查链接产物、调用 esptool 合并镜像并写入清单。更改网页资源也需要重新编译和烧录。脚本会更新同板型同用途的打包文件，若需回退，请先保存原来的完整目录。
+
+### 编译选项
+
+[通用默认配置](sdkconfig.defaults)与[板型默认配置](boards/)共同生成 `build-<板型>/production/sdkconfig`。已有的构建目录会保留其配置。根目录的旧 `sdkconfig` 不控制脚本构建，最终值应以包内 `sdkconfig.json` 为准。
+
+| 配置 | 默认值 | 用途 |
+|---|---|---|
+| `CONFIG_SYNC_BOARD_CORE` / `CONFIG_SYNC_BOARD_SUPERMINI` | 由 `core` 或 `supermini` 选择 | 决定指示灯、日志和部分 Wi-Fi 启动策略。板型与配置不符时 [CMake 校验](boards/validate.cmake)会阻止构建。 |
+| `CONFIG_SYNC_SEEKER_TIME_PACKET` | `y` | 在 `ESP32 SYNC outputs` 中关闭 `Send Seeker GPZDA sentences on GPIO5`，即可使用仅 PPS 模式。 |
+| `CONFIG_SYNC_WIFI_TX_POWER_QDBM` | `34`，可设 8–80 | 每单位 0.25 dBm，默认请求上限 8.5 dBm。驱动可进一步限制，查看串口 `AP TX power` 的实际回读值。 |
+| `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG` / `CONFIG_ESP_CONSOLE_SECONDARY_NONE` | 均为 `y` | 保留 USB 控制台，避免应用日志占用 Seeker 的 UART0。 |
+
+要在 Docker 中调整某块板的配置，先按上节完成该板构建，再在仓库根目录的 Bash 终端运行以下命令。保存并退出 `menuconfig` 后重新构建。选项定义见 [Kconfig.projbuild](main/Kconfig.projbuild)。
+
+```bash
+board=core
+source scripts/board.sh "$board"
+docker run --rm -it --user "$(id -u):$(id -g)" \
+  -e IDF_TARGET=esp32c3 -e CCACHE_DIR=/tmp/esp32-sync-ccache \
+  -v "$PWD:/project" -w /project "$idf_image" \
+  idf.py -B "/project/build-$board/production" \
+  -D SYNC_BOARD="$board" -D SDKCONFIG="/project/build-$board/production/sdkconfig" \
+  -D SDKCONFIG_DEFAULTS="/project/sdkconfig.defaults;/project/boards/$board.defaults" menuconfig
+./scripts/build.sh "$board"
+```
+
+直接使用原生 ESP-IDF 的步骤见[部署教程第 11 节](docs/BUILD_AND_DEPLOY.md#11-可选的原生-esp-idf-构建方法)。定时器和串口代码依赖 C3 寄存器、UART LL 接口和特定编译器生成的指令，升级 SDK 后要重新验证反汇编与实物时序。
+
+### 构建产物与 Flash 布局
+
+以 CORE 为例，`build-core/production/` 保留 ELF、编译配置及构建缓存，`dist/core/production/` 是可交付的固件包。两块板均使用 DIO、80 MHz、4 MB Flash，[分区表](partitions.csv)只有一个 2 MiB 的 factory 应用分区，没有 OTA 分区。
+
+| 起始地址 | 文件或分区 | 用途 |
+|---|---|---|
+| `0x0000` | `bootloader.bin` | 二级引导程序 |
+| `0x8000` | `partition-table.bin` | 分区表 |
+| `0x9000` | `nvs`，大小 `0x6000` | 保存网络、指示灯等设置，常规分段升级跳过 |
+| `0xF000` | `phy_init`，大小 `0x1000` | PHY 初始化分区 |
+| `0x10000` | `esp32_sync.bin` | 生产应用，分区大小 `0x200000` |
+
+- `manifest.json` 记录目标、板型、用途、应用版本、SDK 镜像摘要、Flash 参数、各镜像偏移与 SHA-256。`sdkconfig.json` 保存实际编译配置，`flash_args` 与 `flasher_args.json` 保存烧录参数。
+- `pps-disassembly.txt` 保存关键函数反汇编与静态检查结果。`esp32-sync-merged.bin` 从 `0x0` 连续写入，跨过 NVS 区域，但不会擦除整片 4 MB Flash。
+- 生产包与独立热点诊断包分别存放在 `production/` 和 `ap-probe/`。回退时选择同一板型、同一次构建产生的完整分段包，避免混用 bootloader、分区表和应用。
+
+## 工程结构与测试
+
+### 从上电到输出
+
+[app_main.c](main/app_main.c) 先初始化设置，再启动同步引擎和健康日志，随后启动网络与 HTTP 服务。CORE 在同步定时器启动后额外等待 150 ms 才初始化 Wi-Fi，尽量避开首秒两个串口的提交窗口。CORE 优先使用 20 MHz 带宽，仅在开机时对 `esp_wifi_start()` 失败最多重试两次，每次间隔 500 ms。功率设置失败会停止热点并记录错误。
+
+| 源码入口 | 职责 |
+|---|---|
+| [sync_core.h](main/sync_core.h) / [sync_core.c](main/sync_core.c) | 时序常量、主状态机、UTC 换算、重新对齐整秒、LED 截止时间、NMEA 编码与参数校验 |
+| [sync_output.c](main/sync_output.c) | GPTimer 中断、GPIO 原子写入、相机槽位、双串口提交、校时等待与故障停机 |
+| [core_log.c](main/core_log.c) / [引导日志钩子](bootloader_components/core_console/hooks.c) | CORE 的应用与引导日志。应用通过 GPIO21 异步输出，队列拥塞时丢弃日志，查看 `log_drops`。 |
+| [settings.c](main/settings.c) / [network.c](main/network.c) | NVS 初始化与恢复、LED 保存、热点与 DHCP、Wi-Fi 异步切换和失败回退 |
+| [web_server.c](main/web_server.c) / [main/web](main/web/) | 五个 API 操作及首页、CSS、JavaScript、时间转换脚本四个静态资源 |
+| [package_firmware.py](scripts/package_firmware.py) / [verify_package.py](scripts/verify_package.py) | 生成独立固件包，检查实际编译板型、用途、芯片、分段偏移与摘要 |
+| [diagnostics/softap](diagnostics/softap/) | 独立热点诊断应用，隔离生产固件的输出、网页及保存的 Wi-Fi 配置 |
+
+### 测试覆盖
+
+| 执行入口 | 覆盖范围 |
+|---|---|
+| [test.sh](scripts/test.sh) 的 C 测试 | [核心时序](tests/test_core.c)、[实际中断和发送逻辑](tests/test_output.c)、[设置](tests/test_settings.c)、[网络](tests/test_network.c)及[热点诊断](tests/test_ap_probe.c)。覆盖双板、Seeker 开关、10,000 个 PPS 周期与 100,000 个相机脉冲、队列积压、超时和校时恢复。硬件及部分 SDK 调用由主机替身提供。 |
+| [test.sh](scripts/test.sh) 的网页与打包测试 | [时间转换](tests/test_time.cjs)、[页面交互](tests/test_led_ui.cjs)、[固件包](tests/test_package_firmware.py)。检查跨日与闰日、保存竞态、通信恢复、板型错配、合并失败时保留旧包等。 |
+| [test-http.sh](scripts/test-http.sh) | 在固定 SDK 镜像内使用真实 cJSON 和 [HTTP 测试](tests/test_http.c)，覆盖双板的路由、分段接收、参数边界、密码保护和错误响应。 |
+| [build.sh](scripts/build.sh) → [check_iram.py](scripts/check_iram.py) | 从 ELF 检查项目中断路径的直接引用、IRAM/ROM 入口、共沿及 LED 寄存器写入、串口使能前的空闲高电平预置。检查范围不含全部 SDK 内部路径或间接调用。 |
+
+## 自动构建与版本发布
+
+[GitHub Actions 工作流](.github/workflows/firmware.yml) 使用 Ubuntu 24.04 运行器。测试任务和两块板的构建任务并行执行，各板分别校验烧录分段及合并镜像的摘要。
+
+| 触发方式 | 产物 |
+|---|---|
+| 推送到 `master` 或 `main` | 在[运行记录](https://github.com/gloryhry/ESP32-SYNC/actions/workflows/firmware.yml)的 Artifacts 中保存两份生产固件及许可证 |
+| 推送 Git 标签 | 重新运行测试和双板构建。全部成功后下载本次产物，核对标签提交及两板版本，发布两个 ZIP 和对应版本的 `SHA256SUMS` |
+
+[发布脚本](scripts/prepare_release.sh)将附注标签的标题和正文写入中文说明，保留最近可达的上一标签以来最多 50 条提交标题，并链接到完整差异、对应源码和烧录教程。首次发布列出最近提交。Git 标签不会自动修改 [CMakeLists.txt](CMakeLists.txt) 中的应用版本。
+
+首版可核对 [master 构建](https://github.com/gloryhry/ESP32-SYNC/actions/runs/52431450180)、[标签构建与发布](https://github.com/gloryhry/ESP32-SYNC/actions/runs/52431842979)和 [v0.0.1 发布说明](https://github.com/gloryhry/ESP32-SYNC/releases/tag/v0.0.1)。自动打包的 `hardware_acceptance` 为 `NOT_RUN`，实板结果以对应硬件、固件摘要和测试记录为准。
+
+
+## 验收方法与实测结果
+
+### 如何判断三路同步是否生效
+
+| 检查层级 | 建议操作 | 能判断什么 |
+|---|---|---|
+| 固件包 | 核对 ZIP、`manifest.json`、板型和各镜像 SHA-256 | 文件是否完整、目标配置是否一致 |
+| 发送端软件 | 连续读取健康日志和 `/api/status`，对比计数增量、校时阶段及异常 | 固件是否调度、提交并完成发送，是否发生丢弃或停机 |
+| 物理波形 | 同时采集 GPIO4、5、6、7、10，解码两个 UART。记录测量点、阈值、通道偏差、最小值与最大值 | 共沿差、周期、脉宽、起始位偏移和实际报文内容 |
+| 接收端 | 对照设备锁定状态、SDK 原始时间、ROS Header、雷达包头和相机实际帧间隔 | 设备是否采纳时间、是否丢帧、重复或回退，以及锁定状态是否符合要求 |
+
+按[验收计划](docs/ACCEPTANCE.md#稳定输出测量)，建议以至少 20 MHz 采样率连续采集 30 分钟，覆盖空闲、网页并发访问、修改设置和热点重连。目标包括开发板端 GPIO4 与 GPIO6 对应上升沿差 **≤1 µs**、两路周期 **1,000 ms ±1 ms**，以及 GPIO7 首位位于沿后 **10–50 ms**。把主动校时的停发区间单独标注。上述数值是验收目标，不能从定时器分辨率或一次寄存器写入直接推算出达标结论。
+
+### 已有证据与待验项目
+
+- **CORE 与 Seeker，应用 1.4.0**。[2026-12-28 联调记录](docs/verification/2026-12-28-seeker-gpzda.md)中，运行时跨月校时约 210 秒后，相机仍沿用旧日期。保持 ESP32 已校时，单独断电重启 Seeker 后，SDK 图像、IMU 和 ROS 四路鱼眼及 IMU 均采用新 UTC。
+- **时间戳质量仍需检查**。同轮 ROS 采集持续 45.15 秒，四路鱼眼各出现 169 次相邻时间戳重复，8,833 条 IMU 样本无重复或回退，前向视差没有样本。没有相机内部 chronyd 锁定状态或同步口波形，无法据此确认 PPS 锁定和相位精度。
+- **板型与版本要对应**。[CORE 1.3.0 记录](docs/verification/2026-12-28-core.md)验证了当时的启动、热点、指示灯和发送端运行，使用的是旧版 Seeker 报文。SuperMini 的本版实板、MID360 和 Gemini 2L 接收端、完整波形压力测试仍待验收。历史烧录记录中的应用摘要只标识各次被测镜像。
+
+## 故障排查与恢复
+
+建议先保留板型、版本、固件包摘要、串口日志、`/api/status` 和接收端原始数据，再决定是否改配置或重新烧录。
+
+| 现象 | 优先检查 |
+|---|---|
+| 烧录脚本拒绝固件包 | 检查 `core` / `supermini`、`production` / `ap-probe`、清单与实际文件。重新下载或构建完整包，不要手工改清单绕过检查。 |
+| 无法连接串口 | 确认 USB 线支持数据、端口未占用且权限正确。必要时按住 BOOT，按下并松开 RESET，再松开 BOOT，等待重新枚举并核对端口。 |
+| 打开日志后设备似乎重启 | 使用项目的 `monitor`，查看 `uptime_ms` 是否归零和是否出现启动日志。部分工具打开串口时会改变 DTR/RTS。 |
+| 看不到热点 | 检查是否使用了已保存的 SSID，再看 `settings_init`、`network_start`、`AP_START`、BSSID 和功率回读。一次漏扫无法确定故障原因。 |
+| 已连热点但网页打不开 | 确认地址在 `192.168.0.0/24`，保持无互联网连接，使用 HTTP，排除代理、VPN 和同网段路由冲突。检查 DHCP、`web_server_start` 与 `/api/status`。 |
+| 校时后没有脉冲或返回 `409` | 先看 `running` 与 `wait_reason`。`drain`、`time` 期间等待恢复，若 `running=false` 则保存故障计数和日志后重启。 |
+| GPIO4 有 PPS 但没有串口报文 | 查看 `seeker_uart.enabled`。开启时核对 GPIO5 → RX、共地、9600 8N1、GPZDA 格式及该通道的丢弃计数。 |
+| 相机时间不正确或触发数不足 | Seeker 检查 UTC 日期、开机顺序和软件授时设置。Gemini 核对同步口电平、硬件触发模式、30 fps 档位和实际接收帧率。 |
+| 发送或队列丢弃计数增长 | 分别检查 `seeker_uart` 与 `uart` 的 `tx_delay_us`、`queue_drops`、`tx_errors`。将异常时刻与启动、无线重连和波形记录对照。 |
+
+### 忘记热点密码
+
+**以下操作会擦除整个 NVS 分区，同时重置热点和指示灯时长。** 仅在需要恢复默认配置时使用。示例以 CORE 和 `/dev/ttyACM0` 为例，执行前核对实际设备。
+
+```bash
+./scripts/flash.sh core /dev/ttyACM0 reset-network
+```
+
+脚本从 `0x9000` 擦除 `0x6000` 字节。断电重启开发板后，连接默认开放热点 `ESP32_SYNC`，重新设置密码、指示灯并校时。
+
+### 使用独立热点诊断固件
+
+生产固件的无线问题可按 [Wi-Fi 诊断指南](docs/WIFI_DIAGNOSIS.md)逐步排查。下列诊断流程会**替换生产应用并中断三路同步**。先确认手头有可恢复的同板型生产包。若只需要构建诊断包，执行第一条即可。
+
+```bash
+./scripts/build-ap-probe.sh core
+./scripts/flash-ap-probe.sh core /dev/ttyACM0 flash
+./scripts/flash-ap-probe.sh core /dev/ttyACM0 monitor
+```
+
+诊断应用使用独立的开放热点 `ESP32_SYNC_DIAG`，不运行生产同步输出或 HTTP 服务，不读取生产热点配置，也不会在 NVS 初始化失败时自动擦除分区。通过串口回读 IP、连接和 DHCP 事件。诊断结束后退出监视器，用 `./scripts/flash.sh core /dev/ttyACM0 flash` 恢复生产包，再检查版本、配置和 UTC。
+
+## 版本记录
+
+以下使用固件应用版本。历史记录保留当时的接线、协议、实测条件与结论，部署当前版本时请以本文前面的参数为准。
+
+| 应用版本 | 主要变化与验证记录 |
+|---|---|
+| **1.4.0** | [Seeker 改用 9600 8N1 GPZDA，GPIO4 高电平缩短至约 5 ms，补充 SDK 和 ROS 实机联调](docs/verification/2026-12-28-seeker-gpzda.md) |
+| **1.3.0** | [适配 CORE 与 SuperMini，区分板载灯、日志通道、启动策略和固件包](docs/verification/2026-12-28-core.md) |
+| **1.2.0** | [新增 Gemini 2L 10 Hz 触发](docs/verification/2026-11-13-gemini-trigger.md)，[更新接线及网页帮助并回读验证](docs/verification/2026-11-23-gemini-sync-flash.md) |
+| **1.1.6** | [恢复下降沿入队和双 UART 任务发送，修复 GPIO5/7 接管前的空闲电平](docs/verification/2026-10-27-fall-tx-idle.md) · [硬件输出方案比较](docs/verification/2026-10-27-gpio-hardware-comparison.md) |
+| **1.1.5** | [试验在共同上升沿回调中提交 Seeker 报文](docs/verification/2026-10-27-seeker-rise-isr.md) · [当时的烧录与验证](docs/verification/2026-10-27-seeker-rise-flash.md) |
+| **1.1.4** | [恢复默认发送 Seeker 时间包](docs/verification/2026-10-27-seeker-restore-flash.md) |
+| **1.1.3** | [取消上电后额外 10 秒等待，保留校时停发](docs/verification/2026-10-27-immediate-start-flash.md) |
+| **1.1.2** | [Seeker 默认仅 PPS 的历史版本](docs/verification/2026-10-27-seeker-pps-only-flash.md) |
+| **1.1.1** | [启动及校时等待机制验证](docs/verification/2026-10-26-wait-10s-flash.md) |
+| **1.1.0 及早期记录** | [双协议烧录](docs/verification/2026-10-26-dual-protocol-flash.md) · [旧协议核对](docs/verification/2026-10-26-seeker-protocol-audit.md) · [Seeker Header 观测](docs/verification/2026-10-26-seeker-header-sync.md) · [热点恢复](docs/verification/2026-10-24-wifi-recovery.md) |
 
 ## 许可证
 
