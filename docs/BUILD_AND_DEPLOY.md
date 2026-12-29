@@ -4,7 +4,7 @@
 
 项目目录以 `/home/glory/ESP32SYNC` 为例；在其他电脑上操作时，替换为实际路径。所有命令在电脑终端执行，除非另有说明，工作目录均为项目根目录。同一节内定义的变量需在同一终端使用。
 
-**1.4.0 双板流程**（2026-12-28）。下文以 `core` 为例，SuperMini 请将命令、配置和目录中的 `core` 换成 `supermini`。每次显式选择目标。CORE 仅适用于外置 Flash 且 D4 接 GPIO12 的经典款，内置 Flash 变体不能据此使用 GPIO12。用 PCB 丝印确认引脚。参考[板型记录](verification/2026-12-28-core.md)。
+**1.4.0 双板流程**（2026-12-28）。下文以 `core` 为例，SuperMini 请将命令、配置和目录中的 `core` 换成 `supermini`。每次显式选择目标。CORE 仅适用于外置 Flash 且 D4 接 GPIO12 的经典款，内置 Flash 变体不能据此使用 GPIO12。用 PCB 丝印确认引脚。参考[板型记录](verification/2026-12-28-core.md)和[GPZDA 实机联调](verification/2026-12-28-seeker-gpzda.md)。
 
 早期教程核对日期：2026-11-13；Gemini 2L 同步说明按用户提供的 V1.7 规格书于 2026-11-23 更新。当前固件包的 `hardware_acceptance` 为 `NOT_RUN`；已有软件验证记录见 [验收文档](ACCEPTANCE.md)。完成烧录后仍需按本文检查实机，不能将编译通过等同于物理同步达标。
 
@@ -65,6 +65,8 @@ ls main scripts
 | 第二路 GPRMC | GPIO7，UART1 TX，9600 baud、8N1，沿后目标 20 ms |
 | 第三路 Gemini 2L | GPIO10，10 Hz、1 ms 高脉冲，0、100…900 ms |
 | 板载指示灯 | CORE GPIO12 高有效，SuperMini GPIO8 低有效，默认每次 PPS 亮 300 ms |
+
+Seeker 时间包默认启用（`CONFIG_SYNC_SEEKER_TIME_PACKET=y`）；需要仅 PPS 时，在 ESP-IDF `menuconfig` 的 `ESP32 SYNC outputs` 中关闭 `Send Seeker timestamp packets on GPIO5`，重新编译并烧录。它是编译设置，不在网页或 NVS 中保存。
 
 保留 `sdkconfig.defaults`、`boards/`、`bootloader_components/` 和 `partitions.csv`。配置生成在各自的构建目录，旧版根目录的 `sdkconfig` 不再生效。普通编译不需要执行 `idf.py set-target`，也不需要重新配置 `menuconfig`。输出模块使用了固定 SDK 的底层接口，升级 SDK 或更换板型需要重新验证。
 
@@ -357,9 +359,13 @@ curl --noproxy '*' --fail --max-time 5 http://192.168.0.1/api/config | python3 -
 | `pps.sequence` | 持续增加，通常每秒增加 1 |
 | `gemini_trigger` | `enabled=true`、`pin=10`、`period_us=100000`、`high_us=1000`；`count` 正常每秒约增加 10，`pulse_index` 为最近触发的 0–9 槽位 |
 | `uart.count`、`seeker_uart.count` | MID360 与 Seeker 完整发送计数持续增加；关闭 Seeker 时间包时其计数才保持 0 |
+| `seeker_uart.enabled` | 默认 `true`，第一路 PPS + GPZDA；关闭后为 `false`、仅 PPS |
 | `uart.last_sentence` | 第二路以 `$GPRMC,` 开头，`uart.baud=9600`、`uart.pins=[7]` |
+| `seeker_uart.last_sentence` | 以 `$GPZDA,` 开头，38 字节含 CRLF，`baud=9600`、`pins=[5]` |
 | `seeker_uart.pps_high_us`、`uart.pps_high_us` | 分别为 5,000 和 100,000。两路的 `pps_high` 分别表示当前高低电平 |
+| `seeker_uart.sec`、`seeker_uart.nsec` | 对应最近提交的 PPS 整秒，纳秒字段固定为 0 |
 | `uart.tx_delay_us` | 正常接近 20,000；提交窗口 10,000–49,900 µs |
+| `seeker_uart.tx_delay_us` | 正常接近 5,000，GPIO4 下降沿后提交 |
 | 两路的 `dropped`、`queue_drops`、`tx_errors` | 分别检查；全局 counters 为两路合计，timer_faults 为共享引擎计数 |
 | `counters.timer_faults`、`counters.tx_errors` | 正常运行应为 0，不应持续增加 |
 | `counters.dropped`、`counters.queue_drops` | 正常负载下不应持续增加 |
@@ -379,6 +385,7 @@ Seeker 关闭时其序号及计数保持 0。对已启用的通道，本周期�
 | 信号 | 预期行为 |
 |---|---|
 | GPIO4、GPIO6 | 共同上升沿，每秒一次，高电平分别约 5 ms 和 100 ms |
+| GPIO5 | 默认每秒一条 GPZDA，GPIO4 下降沿后开始，约在上升沿后 5 ms，XOR 校验、CRLF 结尾 |
 | GPIO7 | 每秒一条 GPRMC，校验正确、CRLF 结尾，目标沿后 20 ms 开始，物理起始位应在 10–50 ms |
 | 时间与 PPS | GPZDA 和 GPRMC 标识同一次上升沿的 UTC 整秒 |
 | 发完时间 | 70 字节 GPRMC 约需 73 ms，正常沿后约 93 ms 完成；38 字节 GPZDA 约需 39.58 ms，正常沿后约 45 ms 完成 |
@@ -401,10 +408,11 @@ Seeker 关闭时其序号及计数保持 0。对已启用的通道，本周期�
 
 同步输出为 **3.3V TTL**。两台设备分别按其规格独立供电并与开发板共地。不要将 RS-232 或 5V 信号直接接入。GPIO5 默认发送 GPZDA，不能作为 MID360 GPRMC 输入。
 
-1. 用逻辑分析仪先验证两个 PPS、GPIO5 Seeker 时间包和 GPIO7 MID360 串口数据。
-2. MID360 接口观察方向按 [官方手册下载页](https://www.livoxtech.com/mid-360/downloads)核对，线缆插头和焊接面可能镜像。设备通过网口连接采集电脑；ESP32 热点仅用于配置。
-3. 排除网络内 PTP 主时钟影响，检查 Livox Viewer 的 GPS 同步状态，或点云包头 `timestamp_type=2`。记录设备序列号、固件版本、固件包摘要和原始点云时间戳。
-4. 校时后记录两台设备重新同步的过程，不能将相机/点云内部采样时刻差解释为 PPS 引脚边沿差。
+1. 用逻辑分析仪先验证两个 PPS、GPIO5 Seeker 时间包和 GPIO7 MID360 串口数据。GPZDA 字段、异或校验和固定示例见 [README 协议说明](../README.md#seeker-时间包)。
+2. ESP32 上电后从默认日期起算。先用网页校时，等至少 10 秒的停发结束，确认 `wait_reason=none` 且 `seeker_uart.last_sentence` 显示正确 UTC 并逐秒更新，再给 Seeker 上电。ROS1 用 `roslaunch seeker 1seeker_nodelet.launch time_sync:=false` 关闭主机软件授时，读回 `/seeker_node/time_sync`。若相机仍在旧日期，保持 ESP32 供电，单独断电重启 Seeker，等 USB 重新枚举后重启驱动。采集前核实 SDK 与 ROS 图像、IMU 时间戳，留意开流初期的旧数据和重复时间戳，见[实机记录](verification/2026-12-28-seeker-gpzda.md)。设备端可访问时核实 UART 接收日志和 chronyd 的 PPS 锁定状态。仅凭时间跟随无法判定物理相位精度。
+3. MID360 接口观察方向按 [官方手册下载页](https://www.livoxtech.com/mid-360/downloads)核对，线缆插头和焊接面可能镜像。设备通过网口连接采集电脑；ESP32 热点仅用于配置。
+4. 排除网络内 PTP 主时钟影响，检查 Livox Viewer 的 GPS 同步状态，或点云包头 `timestamp_type=2`。记录设备序列号、固件版本、固件包摘要和原始点云时间戳。
+5. 校时后记录两台设备重新同步的过程，不能将相机/点云内部采样时刻差解释为 PPS 引脚边沿差。
 
 MID360 同步方法和优先级见 [Livox 官方说明](https://livox-wiki-en.readthedocs.io/en/latest/tutorials/new_product/common/time_sync.html)。GPRMC 的固定模拟位置和状态 `A` 不表示真实 GNSS 定位，浏览器时钟与晶振也不构成高精度 UTC 基准。完整检查和待填记录见 [验收记录](ACCEPTANCE.md)。
 

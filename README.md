@@ -4,6 +4,10 @@
 
 **板型必选。** 合宙 CORE ESP32-C3 经典版（外置 Flash、板载 USB 转串口）使用 `core`，ESP32-C3 SuperMini 使用 `supermini`。以下以 CORE 为例。切换开发板时同时替换命令和目录中的 `core`。两块板的 GPIO 编号相同，排针位置不同，按丝印接线。不要给内置 Flash 占用 GPIO12 的板卡烧录 CORE 版。详见[双板适配与实测](docs/verification/2026-12-28-core.md)。
 
+**1.4.0 授时变更（2026-12-28）**：Seeker 改为 1 Hz PPS（高电平约 5 ms）与 9600 8N1 GPZDA。已移除旧的 115200 二进制协议。MID360 保持约 100 ms 的 PPS 与沿后 20 ms 的 GPRMC，Gemini 2L 保持 10 Hz、1 ms 高脉冲。[烧录及 Seeker 联调结果](docs/verification/2026-12-28-seeker-gpzda.md)。
+
+**上电即授时。** ESP32 每次重启从 2026-01-01 00:00:00 UTC 起算。需要真实日期时，建议先给 ESP32 网页校时，确认 GPZDA 已恢复并显示正确日期，再给 Seeker 上电。若相机仍在旧日期，保持 ESP32 供电，单独断电重启 Seeker 并重新打开驱动。采集前核对图像和 IMU 时间戳。需要仅 PPS 时，在 `menuconfig` → `ESP32 SYNC outputs` 关闭 `CONFIG_SYNC_SEEKER_TIME_PACKET` 后重新编译烧录。
+
 历史版本 **1.1.1** 已重新编译并通过 `/dev/ttyACM0` 分段烧录。启动等待 10 秒；网页校时完整结束当前输出后停发至少 10 秒，再于新 UTC 整秒恢复。真实 HTTP 已验证启动静默、两种校时来源的停发/恢复和重复请求 409，异常为 0，原蓝灯 200 ms 设置保留，见 [本次烧录与 10 秒等待验证](docs/verification/2026-10-26-wait-10s-flash.md)。历史双协议烧录见 [1.1.0 记录](docs/verification/2026-10-26-dual-protocol-flash.md)，Wi-Fi 故障背景见 [诊断说明](docs/WIFI_DIAGNOSIS.md)。物理波形与 Seeker/MID360 接收端仍需验收；先前 Seeker 原始 Header 未采用 ESP32 UTC 的现象见 [Header 记录](docs/verification/2026-10-26-seeker-header-sync.md)，本次未复测接收端。
 
 历史版本 **1.1.2** 已重新编译并通过 `/dev/ttyACM0` 分段烧录，启动版本和 ELF 匹配；串口观测中 PPS/MID360 持续输出、Seeker 时间包计数始终为 0，异常为 0，原蓝灯 200 ms 设置保留。见 [本次烧录记录](docs/verification/2026-10-27-seeker-pps-only-flash.md) 和 [验收记录](docs/ACCEPTANCE.md)。物理波形和接收端仍待验收。
@@ -50,6 +54,16 @@
 开发板所有输出为 **3.3V TTL**。Gemini 2L 默认采用 **3V3 电源脚 → 1 脚 VCC、GPIO10 → 6 脚 VSYNC_IN、GND → 8 脚**，同步口设为 3.3V 后直接触发，无需电平转换。VCC 使用稳压电源，按规格书的输入电流 ≥100mA、电源纹波 ≤50mV/AC 核对 3V3 供电余量，不能用普通 GPIO 供电。相机本体仍由 USB 供电；Seeker/MID360 使用各自合规的独立电源。若 VCC 悬空，同步口为默认 1.8V，GPIO10 必须经 3.3V → 1.8V 转换后接入。接头按规格书图 4-14-4 的观察方向核对。不要连接 RS-232 或 5V 电平信号。采用短线、可靠共地、尽量一致的两路长度和负载。开发板输出引脚处的对齐指标不包含线缆传播和雷达内部处理延迟。
 
 Seeker 默认连接 GPIO4 PPS、GPIO5 时间同步串口 RX 与 GND，接头编号按相机资料核对。MID360 引脚号以 [Livox Mid-360 官方手册](https://www.livoxtech.com/mid-360/downloads) 中机身接口图的观察方向为准，面对线缆插头和焊接面可能互为镜像；按连接器编号核对，不按线色猜测。同步参数见 [Livox 官方同步说明](https://livox-wiki-en.readthedocs.io/en/latest/tutorials/new_product/common/time_sync.html)。GPIO4–7 用于本项目输出，不再用作外接 JTAG；CORE 用板载 Type-C 调试，SuperMini 使用原生 USB Serial/JTAG。
+
+## 自动构建与版本发布
+
+推送到 `master` 或 `main` 时，[GitHub Actions](https://github.com/gloryhry/ESP32-SYNC/actions/workflows/firmware.yml) 运行主机、网页、打包和 HTTP 测试，并行编译 CORE 与 SuperMini 的生产固件。两份固件均经过 IRAM 检查、板型与烧录偏移核对和镜像 SHA-256 校验，可在该次运行的 Artifacts 中下载。
+
+推送任意 Git 标签时，全部测试和双板构建通过后，工作流会在 [Releases](https://github.com/gloryhry/ESP32-SYNC/releases) 发布 `esp32-sync-core.zip`、`esp32-sync-supermini.zip` 和 `SHA256SUMS`。中文说明列出应用版本、板型、烧录注意事项及上一个可达标签以来的提交摘要，首次发布列出最近提交。摘要保留提交标题原文，最多 50 条。使用附注标签时，标签的标题和正文也会写入 Release。
+
+首次 GitHub 发布标签为 `v0.0.1`，对应固件应用版本 `1.4.0`。固件内的版本号由 [CMakeLists.txt](CMakeLists.txt) 指定，打标签不会改写它。
+
+按实物板型下载 ZIP，解压后保留 `dist/<板型>/production/` 目录结构，可配合对应版本源码中的 `scripts/flash.sh` 使用。升级时优先分段烧录，**写入合并镜像会覆盖 NVS 配置**。自动构建不包含实物验收。
 
 ## 构建与烧录
 
@@ -120,6 +134,7 @@ SSID 支持有效 UTF-8，长度 1–32 字节，不含控制字符。密码为�
 - 每次启动初始化完成后立即输出，未校时的首个 PPS 标识 `2026-01-01 00:00:00 UTC`，校时结果不写入 Flash，断电不保持时钟。
 - 两路 PPS 周期均为 1,000,000 µs。1 MHz GPTimer 按绝对整秒排程。一次 W1TS 写入同时拉高 GPIO4、GPIO6、GPIO10。GPIO4 以实际拉高后的计数为起点，5,000 µs 后单独拉低。GPIO6 在计划整秒后 100,000 µs 单独拉低。物理脉宽与 ≤1 µs 边沿差需测量。
 - 第三路 GPIO10 固定启用，周期 100,000 µs，目标高电平 1,000 µs，每个 PPS 周期在计划起点的 0、100…900 ms 触发。后续槽位采用绝对排程，下降沿基于拉高后的实际计数；ISR 延迟会影响物理波形，目标脉宽与抖动须实测。相机独立事件不推进 PPS 状态机。
+- 第一路默认启用 `CONFIG_SYNC_SEEKER_TIME_PACKET`。UART0 → GPIO5，9600 8N1，无流控。GPIO4 下降沿后立即入队，38 字节 GPZDA 传输约 39.58 ms。关闭时保留 5 ms PPS，GPIO5 空闲高电平，报文为空、发送计数为 0。
 - 第二路 UART1 → GPIO7，9600 8N1，无流控；在实际沿后计数加 20 ms 通知发送原有 GPRMC。70 字节传输约 72.917 ms，正常约在沿后 93 ms 完成。
 - 第二路提交允许沿后 10,000–49,900 µs，预留 100 µs 给检查至首字节写入；物理首字节验收窗口为 10–50 ms。第一路从计划整秒计算，在 100 ms 截止前也预留 100 µs，仅允许偏移小于 99,900 µs 时提交。超窗、旧版本、旧序号或 FIFO 忙的帧直接丢弃，不补发。
 - 容量为 2 的事件队列携带通道和 PPS 快照，也承载校时控制唤醒；控制事件不计入串口计数或丢弃统计，队列已满时现有事件保证唤醒。唯一发送任务直接填写已启用通道的硬件 FIFO，不使用 UART 软件发送环；有发送在途时每次最多等待 1 ms，分别检查已启用 UART 的完成和 150 ms 超时。
@@ -128,10 +143,6 @@ SSID 支持有效 UTF-8，长度 1–32 字节，不含控制字符。密码为�
 - ISR、控制函数及其数据保持 IRAM/cache-safe 配置。UART0 专用于 Seeker，应用保留 USB Serial/JTAG 控制台。CORE 通过 RMT 在 GPIO21 向板载 USB 转串口芯片异步输出日志，队列拥塞时丢弃日志并记录 log_drops。
 - 校时补偿请求排队和停发的全部耗时。接受请求后取消剩余 Gemini 上升沿，保持当前高脉冲完整。先等 PPS 与 Gemini 均拉低、本周期已启用报文均完成或丢弃、对应 UART 均空闲，再停发至少 10 秒，于新 UTC 整秒统一恢复（静默约 10–11 秒）。期间不会产生后续旧时间 PPS。若在首个 PPS 前收到校时请求，同样遵循校时停发至少 10 秒的规则。`time_pending` 保持到首次新时间 PPS，期间重复请求返回 409；`calibration_count` 在该上升沿增加。
 - PPS 或 Gemini 事件迟到超过 5 ms、排程失败或已启用 UART 超过 150 ms 未完成时，两路 PPS 与 GPIO10 停在低电平、指示灯熄灭；保存设置不会恢复故障输出。单独熄灯事件迟到时立即熄灯，不计入主时序迟到统计。Gemini 不补发旧槽位；校时因日期越界失败后，从原时基下一次 PPS 的槽位 0 恢复。
-
-`GPRMC` 状态 `A`、零坐标及零速度是为了生成有效的模拟同步输入，不代表真实定位。浏览器系统时钟、Wi-Fi 延迟和晶振漂移会影响绝对 UTC 精度。
-
-首页默认显示 Seeker 时间包，`seeker_uart.enabled=true`，发送计数持续增加；关闭时间包时才显示“仅 PPS”、内容为空且计数为 0。启用时间包时，PPS、Seeker 时间包与 GPRMC 分别带自己的序号；在本周期报文尚未发送前，最近报文仍可属于前一周期。毫秒显示是根据设备快照插值得到，断连后停止推算并标记失效。软件提交延迟不等于物理 TX 首位测量；发送成功不代表接收设备已锁定。
 
 ### Gemini 2L 外部触发
 
@@ -145,6 +156,24 @@ SSID 支持有效 UTF-8，长度 1–32 字节，不含控制字符。密码为�
 - `enabled` 表示固定配置已启用，校时/故障期间仍为 true；结合 `running`、`wait_reason` 判断是否停发。`high` 是 GPIO 的软件驱动快照，计数不证明相机实际收到触发；HTTP 轮询无需也无法展示每个 1 ms 脉冲。
 
 接线与网页帮助说明于 2026-11-23 更新，已重新编译并通过 `/dev/ttyACM0` 分段烧录；设备 Flash 回读的新版帮助与源码一致，Wi-Fi 和指示灯设置保留，详见 [本次编译与烧录记录](docs/verification/2026-11-23-gemini-sync-flash.md)。物理波形和相机接收仍待实测。后续修改网页仍需重新构建并烧录应用。
+
+### Seeker 时间包
+
+本节适用于默认启用 `CONFIG_SYNC_SEEKER_TIME_PACKET` 的固件；关闭该选项时不发送以下报文。
+
+实现与 Seeker 外部参考源码 `usb/uart.c` 的 UART 模式对应。首秒报文如下，末尾的 `\r\n` 表示两个实际字节 0D 0A。
+
+```text
+$GPZDA,000000.00,01,01,2026,00,00*60\r\n
+```
+
+时间字段为 UTC `hhmmss.00`，随后为日、月、四位年份和固定的 `00,00`。校验值是 `$` 与 `*` 之间正文各字节的异或，输出两位大写十六进制。接收程序解析日期和秒数，chronyd 使用 PPS 上升沿校时。参考主机以目标整秒后 100 ms 为启动发送的过期界限，接收解析器没有这个检查。
+
+`/api/status` 的 `seeker_uart.last_sentence` 取代 `last_packet_hex`。保留 `sec`（本次整秒）和 `nsec`（固定 0），`packet_size=38`。分别读取 `seeker_uart` 与 `uart` 下的 `pps_high_us` 和 `pps_high`。旧字段 `pps.high_us` 与 `pps.high` 对应持续时间较长的 GPIO6。
+
+`GPRMC` 状态 `A`、零坐标及零速度是为了生成有效的模拟同步输入，不代表真实定位。浏览器系统时钟、Wi-Fi 延迟和晶振漂移会影响绝对 UTC 精度。
+
+首页默认显示 Seeker 时间包，`seeker_uart.enabled=true`，发送计数持续增加；关闭时间包时才显示“仅 PPS”、内容为空且计数为 0。启用时间包时，PPS、Seeker 时间包与 GPRMC 分别带自己的序号；在本周期报文尚未发送前，最近报文仍可属于前一周期。毫秒显示是根据设备快照插值得到，断连后停止推算并标记失效。软件提交延迟不等于物理 TX 首位测量；发送成功不代表接收设备已锁定。
 
 ## HTTP 接口
 
@@ -210,3 +239,7 @@ python3 tests/preview_server.py
 ![板载指示灯设置预览，数据来自模拟接口](docs/led-settings-preview.png)
 
 硬件验收步骤、记录项目和目前完成状态见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。
+
+## 许可证
+
+本项目采用 [GNU Affero General Public License 第 3 版](LICENSE)（`AGPL-3.0-only`）。第三方组件沿用各自的许可证。
